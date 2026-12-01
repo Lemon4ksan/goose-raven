@@ -1,0 +1,27 @@
+# Binaries and build outputs
+bin/
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+*.o
+
+# Byte-compiled Python
+__pycache__/
+*.py[codz]
+*$py.class
+.ruff_cache/
+
+# Vendor SDK downloads and scratch files
+vendor/
+scratch/
+.gemini/
+
+# goose-lit artifacts
+.lit/cache/
+*.gcrap-cov
+*.gcrap-cov.raw
+*.gcrap-baseline.json
+*.gcrap_bak
+.system_generated/

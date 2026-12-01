@@ -1,0 +1,3248 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Lemon4ksan
+
+// shim/raven_bridge.c - C11 dynamic bridge between goose-raven (Goose)
+// and oscar-soirey/Raven v0.3.0 (Vulkan/Metal/Null shared library).
+//
+// Compiles cleanly with `-std=c11 -Wall -Wextra -Werror` without requiring
+// Raven headers or link libraries. Pass `-DGOOSE_RAVEN_ABI_CHECK -I<include>`
+// via `tools/fetch_raven.py --verify-abi` to statically verify all 82 symbol
+// signatures, struct layouts, and enum constants against `Raven.h`.
+
+#ifndef _WIN32
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#endif
+
+#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef COBJMACROS
+#define COBJMACROS
+#endif
+#include <windows.h>
+#include <wincodec.h>
+#else
+#include <dlfcn.h>
+#include <unistd.h>
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
+#endif
+
+#ifdef GOOSE_RAVEN_ABI_CHECK
+#include <Raven.h>
+#endif
+
+// ============================================================================
+// Goose <-> C ABI types (zero-padding layouts verified by _Static_assert)
+// ============================================================================
+
+typedef struct {
+    const uint8_t *data;
+    int64_t        len;
+} GrBytesRo;
+
+typedef struct {
+    uint8_t *data;
+    int64_t  len;
+} GrBytesRw;
+
+typedef struct {
+    uint32_t kind;
+    uint32_t flags;
+    float    x;
+    float    y;
+    float    w;
+    float    h;
+    float    p0;
+    float    p1;
+    uint32_t rgba;
+    uint32_t resource_id;
+    uint32_t text_start;
+    uint32_t text_len;
+} GrDisplayCmd;
+
+_Static_assert(sizeof(GrDisplayCmd) == 48, "GrDisplayCmd must match 48-byte Goose layout");
+_Static_assert(offsetof(GrDisplayCmd, kind) == 0, "GrDisplayCmd.kind offset");
+_Static_assert(offsetof(GrDisplayCmd, flags) == 4, "GrDisplayCmd.flags offset");
+_Static_assert(offsetof(GrDisplayCmd, x) == 8, "GrDisplayCmd.x offset");
+_Static_assert(offsetof(GrDisplayCmd, y) == 12, "GrDisplayCmd.y offset");
+_Static_assert(offsetof(GrDisplayCmd, w) == 16, "GrDisplayCmd.w offset");
+_Static_assert(offsetof(GrDisplayCmd, h) == 20, "GrDisplayCmd.h offset");
+_Static_assert(offsetof(GrDisplayCmd, p0) == 24, "GrDisplayCmd.p0 offset");
+_Static_assert(offsetof(GrDisplayCmd, p1) == 28, "GrDisplayCmd.p1 offset");
+_Static_assert(offsetof(GrDisplayCmd, rgba) == 32, "GrDisplayCmd.rgba offset");
+_Static_assert(offsetof(GrDisplayCmd, resource_id) == 36, "GrDisplayCmd.resource_id offset");
+_Static_assert(offsetof(GrDisplayCmd, text_start) == 40, "GrDisplayCmd.text_start offset");
+_Static_assert(offsetof(GrDisplayCmd, text_len) == 44, "GrDisplayCmd.text_len offset");
+
+typedef struct {
+    const GrDisplayCmd *data;
+    int64_t                len;
+} GrCmdsRo;
+
+typedef struct {
+    uint32_t kind;
+    uint32_t window_handle;
+    float    x;
+    float    y;
+    float    dx;
+    float    dy;
+    uint32_t key_or_button;
+    uint32_t modifiers;
+    uint32_t codepoint;
+    int32_t  clicks_or_flags;
+} GrGfxEvent;
+
+_Static_assert(sizeof(GrGfxEvent) == 40, "GrGfxEvent must match 40-byte Goose layout");
+_Static_assert(offsetof(GrGfxEvent, kind) == 0, "GrGfxEvent.kind offset");
+_Static_assert(offsetof(GrGfxEvent, window_handle) == 4, "GrGfxEvent.window_handle offset");
+_Static_assert(offsetof(GrGfxEvent, clicks_or_flags) == 36, "GrGfxEvent.clicks_or_flags offset");
+
+// DisplayCmd kinds matching display_list.goose.
+enum {
+    GR_CMD_RECT         = 1,
+    GR_CMD_RECT_OUTLINE = 2,
+    GR_CMD_SHADOW       = 3,
+    GR_CMD_LINE         = 4,
+    GR_CMD_CIRCLE       = 5,
+    GR_CMD_TEXT         = 6,
+    GR_CMD_IMAGE        = 7,
+    GR_CMD_GLASS        = 8,
+    GR_CMD_PUSH_CLIP    = 9,
+    GR_CMD_POP_CLIP     = 10
+};
+
+// GfxError codes matching raven.goose.
+enum {
+    GR_GFX_OK                  = 0,
+    GR_GFX_ERR_LIB_NOT_FOUND   = 1,
+    GR_GFX_ERR_SYMBOL_MISSING  = 2,
+    GR_GFX_ERR_ALREADY_INIT    = 3,
+    GR_GFX_ERR_NOT_INIT        = 4,
+    GR_GFX_ERR_INIT_FAILED     = 5,
+    GR_GFX_ERR_WINDOW_FAILED   = 6,
+    GR_GFX_ERR_LIMIT_EXCEEDED  = 7,
+    GR_GFX_ERR_INVALID_ARG     = 8,
+    GR_GFX_ERR_CAPTURE_FAILED  = 9
+};
+
+// GfxEventKind matching shell.goose.
+enum {
+    GR_EV_NONE        = 0,
+    GR_EV_CLOSE       = 1,
+    GR_EV_RESIZE      = 2,
+    GR_EV_MOUSE_MOVE  = 3,
+    GR_EV_MOUSE_DOWN  = 4,
+    GR_EV_MOUSE_UP    = 5,
+    GR_EV_MOUSE_WHEEL = 6,
+    GR_EV_KEY_DOWN    = 7,
+    GR_EV_KEY_UP      = 8,
+    GR_EV_TEXT_INPUT  = 9,
+    GR_EV_NAV_BACK    = 10,
+    GR_EV_NAV_FORWARD = 11,
+    GR_EV_NAV_RELOAD  = 12,
+    GR_EV_NAV_URL     = 13
+};
+
+// ============================================================================
+// Pinned Raven v0.3.0 ABI mirror (verified by -DGOOSE_RAVEN_ABI_CHECK)
+// ============================================================================
+
+typedef uint32_t GrRid;
+typedef uint32_t GrRuint;
+typedef struct RPainter GrRPainter;
+
+#define GR_R_FALSE      0
+#define GR_R_TRUE       1
+#define GR_R_INVALID_ID ((GrRid)-1)
+
+enum {
+    GR_R_BACKEND_DEFAULT = 0,
+    GR_R_BACKEND_VULKAN  = 0x0001,
+    GR_R_BACKEND_NULL    = 0x0002,
+    GR_R_BACKEND_METAL   = 0x0005
+};
+
+enum {
+    GR_R_WINDOW_SYSTEM_NONE  = 0x0090,
+    GR_R_WINDOW_SYSTEM_WIN32 = 0x0091
+};
+
+enum {
+    GR_R_WINDOW_DEFAULT       = 0,
+    GR_R_WINDOW_HIDDEN        = (1 << 1),
+    GR_R_WINDOW_CUSTOM_HEADER = (1 << 4)
+};
+
+enum {
+    GR_R_CURSOR_ARROW    = 0x00B0,
+    GR_R_CURSOR_IBEAM    = 0x00B1,
+    GR_R_CURSOR_HAND     = 0x00B2,
+    GR_R_CURSOR_RESIZE_H = 0x00B4,
+    GR_R_CURSOR_RESIZE_V = 0x00B5
+};
+
+enum {
+    GR_R_MOD_SHIFT = (1 << 0),
+    GR_R_MOD_CTRL  = (1 << 1),
+    GR_R_MOD_ALT   = (1 << 2),
+    GR_R_MOD_SUPER = (1 << 3)
+};
+
+enum {
+    GR_R_WIDGET_VBOX       = 0x0200,
+    GR_R_WIDGET_HBOX       = 0x0201,
+    GR_R_WIDGET_TEXT_INPUT = 0x0215,
+    GR_R_WIDGET_CUSTOM     = 0x021F
+};
+
+enum {
+    GR_R_FONT_REGULAR     = 0x0420,
+    GR_R_FONT_BOLD        = 0x0421,
+    GR_R_FONT_ITALIC      = 0x0422,
+    GR_R_FONT_BOLD_ITALIC = 0x0423
+};
+
+enum {
+    GR_R_EVENT_NONE          = 0x00C0,
+    GR_R_EVENT_MOUSE_MOVE    = 0x00C1,
+    GR_R_EVENT_MOUSE_DOWN    = 0x00C2,
+    GR_R_EVENT_MOUSE_UP      = 0x00C3,
+    GR_R_EVENT_MOUSE_WHEEL   = 0x00C4,
+    GR_R_EVENT_MOUSE_ENTER   = 0x00C5,
+    GR_R_EVENT_MOUSE_LEAVE   = 0x00C6,
+    GR_R_EVENT_KEY_DOWN      = 0x00C7,
+    GR_R_EVENT_KEY_UP        = 0x00C8,
+    GR_R_EVENT_TEXT          = 0x00C9,
+    GR_R_EVENT_FOCUS_GAINED  = 0x00CA,
+    GR_R_EVENT_FOCUS_LOST    = 0x00CB
+};
+
+typedef struct {
+    int         backend;
+    const char *app_name;
+    int         worker_threads;
+    int         disable_render_thread;
+    int         disable_vsync;
+    int         enable_validation;
+    int         headless;
+    float       ui_scale;
+} GrRInitDesc;
+
+typedef struct {
+    int        type;
+    GrRid   window;
+    GrRid   target;
+    float      x, y;
+    float      local_x, local_y;
+    float      delta_x, delta_y;
+    float      wheel_x, wheel_y;
+    int        button;
+    int        clicks;
+    int        key;
+    GrRuint modifiers;
+    int        repeat;
+    GrRuint codepoint;
+    int        wheel_precise;
+} GrREvent;
+
+typedef struct {
+    int       system;
+    void     *display;
+    uintptr_t window;
+    uintptr_t visual;
+    int       transparent;
+} GrRNativeWindow;
+
+#ifdef GOOSE_RAVEN_ABI_CHECK
+typedef RInitDesc             RavenInitDescArg;
+typedef REvent                RavenEventArg;
+typedef RNativeWindow         RavenNativeWindowArg;
+typedef RBackend              RavenBackendArg;
+typedef RWidgetType           RavenWidgetTypeArg;
+typedef RFontStyle            RavenFontStyleArg;
+typedef RMouseButton          RavenMouseBtnArg;
+typedef RKey                  RavenKeyArg;
+typedef RCursor               RavenCursorArg;
+typedef RWindowCloseCallback  RavenCloseCb;
+typedef RWindowResizeCallback RavenResizeCb;
+typedef RWidgetEventCallback  RavenWidgetEventCb;
+typedef RWidgetDestroyCallback RavenWidgetDestroyCb;
+typedef RButtonClickedCallback RavenBtnClickCb;
+typedef RTextChangedCallback  RavenTextChangedCb;
+typedef RPaintCallback        RavenPaintCb;
+typedef RMeasureCallback      RavenMeasureCb;
+#else
+typedef GrRInitDesc        RavenInitDescArg;
+typedef GrREvent           RavenEventArg;
+typedef GrRNativeWindow    RavenNativeWindowArg;
+typedef int                   RavenBackendArg;
+typedef int                   RavenWidgetTypeArg;
+typedef int                   RavenFontStyleArg;
+typedef int                   RavenMouseBtnArg;
+typedef int                   RavenKeyArg;
+typedef int                   RavenCursorArg;
+typedef int  (*RavenCloseCb)(GrRid window, void *user_data);
+typedef void (*RavenResizeCb)(GrRid window, int width, int height, void *user_data);
+typedef int  (*RavenWidgetEventCb)(GrRid widget, const RavenEventArg *event, void *user_data);
+typedef void (*RavenWidgetDestroyCb)(GrRid widget, void *user_data);
+typedef void (*RavenBtnClickCb)(GrRid button, void *user_data);
+typedef void (*RavenTextChangedCb)(GrRid text_input, const char *text, void *user_data);
+typedef void (*RavenPaintCb)(GrRid widget, GrRPainter *painter, float width, float height, void *user_data);
+typedef void (*RavenMeasureCb)(GrRid widget, float *width, float *height, void *user_data);
+#endif
+
+// 82 pinned Raven v0.3.0 symbols.
+typedef struct {
+    // Core / loop / clipboard (12)
+    int         (*Rinit_ex)(const RavenInitDescArg *desc);
+    void        (*Rshutdown)(void);
+    const char *(*Rget_version)(void);
+    int         (*Rdraw_frame)(void);
+    int         (*Rwait_frame)(double timeout_seconds);
+    void        (*Rpoll_events)(void);
+    void        (*Rquit)(int exit_code);
+    int         (*Ris_running)(void);
+    void        (*Rset_vsync)(int enabled);
+    float       (*Rget_ui_scale)(void);
+    void        (*Rclipboard_set_text)(const char *text);
+    const char *(*Rclipboard_get_text)(void);
+
+    // Windows (19)
+    GrRid    (*Rwindow_create)(const char *title, int width, int height, GrRuint flags);
+    void        (*Rwindow_destroy)(GrRid window);
+    void        (*Rwindow_set_content)(GrRid window, GrRid widget);
+    void        (*Rwindow_set_title)(GrRid window, const char *title);
+    void        (*Rwindow_get_size)(GrRid window, int *width, int *height);
+    float       (*Rwindow_get_scale)(GrRid window);
+    void        (*Rwindow_set_min_size)(GrRid window, int width, int height);
+    void        (*Rwindow_minimize)(GrRid window);
+    void        (*Rwindow_maximize)(GrRid window);
+    void        (*Rwindow_restore)(GrRid window);
+    int         (*Rwindow_is_maximized)(GrRid window);
+    void        (*Rwindow_begin_move)(GrRid window);
+    void        (*Rwindow_set_tab_navigation)(GrRid window, int enabled);
+    void        (*Rwindow_set_clear_color)(GrRid window, float r, float g, float b, float a);
+    void        (*Rwindow_request_redraw)(GrRid window);
+    void        (*Rwindow_set_close_callback)(GrRid window, RavenCloseCb cb, void *user_data);
+    void        (*Rwindow_set_resize_callback)(GrRid window, RavenResizeCb cb, void *user_data);
+    int         (*Rwindow_get_native_handle)(GrRid window, RavenNativeWindowArg *native);
+    uint8_t    *(*Rwindow_capture)(GrRid window, int *width, int *height);
+
+    // Widgets & Chrome (20)
+    GrRid    (*Rwidget_create)(RavenWidgetTypeArg type);
+    void        (*Rwidget_destroy)(GrRid widget);
+    GrRid    (*Rwidget_add_child)(GrRid parent, GrRid child);
+    void        (*Rwidget_invalidate)(GrRid widget);
+    void        (*Rwidget_get_rect)(GrRid widget, float *x, float *y, float *w, float *h);
+    void        (*Rwidget_set_focusable)(GrRid widget, int focusable);
+    void        (*Rwidget_focus)(GrRid widget);
+    void        (*Rwidget_set_cursor)(GrRid widget, RavenCursorArg cursor);
+    void        (*Rwidget_set_event_callback)(GrRid widget, RavenWidgetEventCb cb, void *user_data);
+    void        (*Rwidget_set_destroy_callback)(GrRid widget, RavenWidgetDestroyCb cb, void *user_data);
+    void        (*Rslot_set_padding)(GrRid child, float left, float top, float right, float bottom);
+    void        (*Rslot_set_fill)(GrRid child, float coefficient);
+    void        (*Rslot_set_auto)(GrRid child);
+    void        (*Rpanel_set_spacing)(GrRid panel, float spacing);
+    GrRid    (*Rbutton_create)(const char *text);
+    void        (*Rbutton_set_clicked_callback)(GrRid button, RavenBtnClickCb cb, void *user_data);
+    void        (*Rtext_input_set_text)(GrRid text_input, const char *text);
+    const char *(*Rtext_input_get_text)(GrRid text_input);
+    void        (*Rtext_input_set_placeholder)(GrRid text_input, const char *text);
+    void        (*Rtext_input_set_committed_callback)(GrRid text_input, RavenTextChangedCb cb, void *user_data);
+
+    // Custom Draw (12)
+    void        (*Rcustom_set_paint_callback)(GrRid widget, RavenPaintCb cb, void *user_data);
+    void        (*Rcustom_set_measure_callback)(GrRid widget, RavenMeasureCb cb, void *user_data);
+    void        (*Rdraw_rect)(GrRPainter *p, float x, float y, float w, float h, float r_rad, float r, float g, float b, float a);
+    void        (*Rdraw_rect_outline)(GrRPainter *p, float x, float y, float w, float h, float r_rad, float thick, float r, float g, float b, float a);
+    void        (*Rdraw_shadow)(GrRPainter *p, float x, float y, float w, float h, float r_rad, float blur, float r, float g, float b, float a);
+    void        (*Rdraw_circle)(GrRPainter *p, float cx, float cy, float radius, float r, float g, float b, float a);
+    void        (*Rdraw_line)(GrRPainter *p, float x0, float y0, float x1, float y1, float thick, float r, float g, float b, float a);
+    void        (*Rdraw_image)(GrRPainter *p, GrRid tex, float x, float y, float w, float h, float r, float g, float b, float a);
+    void        (*Rdraw_text)(GrRPainter *p, GrRid font, float size, float x, float y, const char *text, float r, float g, float b, float a);
+    void        (*Rdraw_glass)(GrRPainter *p, float x, float y, float w, float h, float r_rad, float r, float g, float b, float a);
+    void        (*Rdraw_push_clip_rect)(GrRPainter *p, float x, float y, float w, float h);
+    void        (*Rdraw_pop_clip_rect)(GrRPainter *p);
+
+    // Fonts & Textures (16)
+    GrRid    (*Rfont_create)(const char *data, size_t data_size);
+    GrRid    (*Rfont_create_from_file)(const char *path);
+    void        (*Rfont_destroy)(GrRid font);
+    GrRid    (*Rfont_get_default)(void);
+    GrRid    (*Rfont_get_monospace)(void);
+    GrRid    (*Rfont_get_variant)(GrRid font, RavenFontStyleArg style);
+    void        (*Rfont_set_fallback)(GrRid font, GrRid fallback);
+    void        (*Rfont_measure_text)(GrRid font, float size, const char *text, float *w, float *h);
+    GrRid    (*Rtexture_create)(const char *data, size_t data_size);
+    GrRid    (*Rtexture_create_from_svg)(const char *svg, size_t svg_size, float scale);
+    GrRid    (*Rtexture_create_from_pixels)(const uint8_t *rgba, int w, int h);
+    void        (*Rtexture_update)(GrRid tex, const uint8_t *rgba, int w, int h);
+    void        (*Rtexture_destroy)(GrRid tex);
+    void        (*Rtexture_get_size)(GrRid tex, int *w, int *h);
+    uint8_t    *(*Rimage_decode)(const void *data, size_t data_size, int *width, int *height);
+    void        (*Rpixels_free)(uint8_t *pixels);
+
+    // Input Injection (5)
+    void        (*Rwindow_inject_mouse_move)(GrRid window, float x, float y);
+    void        (*Rwindow_inject_mouse_button)(GrRid window, RavenMouseBtnArg button, int pressed);
+    void        (*Rwindow_inject_mouse_wheel)(GrRid window, float wx, float wy);
+    void        (*Rwindow_inject_key)(GrRid window, RavenKeyArg key, int pressed, GrRuint mods);
+    void        (*Rwindow_inject_text)(GrRid window, const char *text);
+} GrRavenApi;
+
+#ifdef GOOSE_RAVEN_ABI_CHECK
+_Static_assert(GR_R_FALSE == R_FALSE, "R_FALSE mismatch");
+_Static_assert(GR_R_TRUE == R_TRUE, "R_TRUE mismatch");
+_Static_assert(GR_R_INVALID_ID == R_INVALID_ID, "R_INVALID_ID mismatch");
+_Static_assert((int)GR_R_BACKEND_DEFAULT == (int)R_BACKEND_DEFAULT, "R_BACKEND_DEFAULT mismatch");
+_Static_assert((int)GR_R_BACKEND_VULKAN == (int)R_BACKEND_VULKAN, "R_BACKEND_VULKAN mismatch");
+_Static_assert((int)GR_R_BACKEND_NULL == (int)R_BACKEND_NULL, "R_BACKEND_NULL mismatch");
+_Static_assert((int)GR_R_BACKEND_METAL == (int)R_BACKEND_METAL, "R_BACKEND_METAL mismatch");
+_Static_assert((int)GR_R_WINDOW_SYSTEM_NONE == (int)R_WINDOW_SYSTEM_NONE, "R_WINDOW_SYSTEM_NONE mismatch");
+_Static_assert((int)GR_R_WINDOW_SYSTEM_WIN32 == (int)R_WINDOW_SYSTEM_WIN32, "R_WINDOW_SYSTEM_WIN32 mismatch");
+_Static_assert(sizeof(GrRNativeWindow) == sizeof(RNativeWindow), "RNativeWindow size mismatch");
+_Static_assert(offsetof(GrRNativeWindow, window) == offsetof(RNativeWindow, window), "RNativeWindow.window offset");
+_Static_assert((int)GR_R_WINDOW_DEFAULT == (int)R_WINDOW_DEFAULT, "R_WINDOW_DEFAULT mismatch");
+_Static_assert((int)GR_R_WINDOW_HIDDEN == (int)R_WINDOW_HIDDEN, "R_WINDOW_HIDDEN mismatch");
+_Static_assert((int)GR_R_WINDOW_CUSTOM_HEADER == (int)R_WINDOW_CUSTOM_HEADER, "R_WINDOW_CUSTOM_HEADER mismatch");
+_Static_assert((int)GR_R_CURSOR_ARROW == (int)R_CURSOR_ARROW, "R_CURSOR_ARROW mismatch");
+_Static_assert((int)GR_R_CURSOR_IBEAM == (int)R_CURSOR_IBEAM, "R_CURSOR_IBEAM mismatch");
+_Static_assert((int)GR_R_CURSOR_HAND == (int)R_CURSOR_HAND, "R_CURSOR_HAND mismatch");
+_Static_assert((int)GR_R_CURSOR_RESIZE_H == (int)R_CURSOR_RESIZE_H, "R_CURSOR_RESIZE_H mismatch");
+_Static_assert((int)GR_R_CURSOR_RESIZE_V == (int)R_CURSOR_RESIZE_V, "R_CURSOR_RESIZE_V mismatch");
+_Static_assert((int)GR_R_MOD_SHIFT == (int)R_MOD_SHIFT, "R_MOD_SHIFT mismatch");
+_Static_assert((int)GR_R_MOD_CTRL == (int)R_MOD_CTRL, "R_MOD_CTRL mismatch");
+_Static_assert((int)GR_R_MOD_ALT == (int)R_MOD_ALT, "R_MOD_ALT mismatch");
+_Static_assert((int)GR_R_MOD_SUPER == (int)R_MOD_SUPER, "R_MOD_SUPER mismatch");
+_Static_assert((int)GR_R_WIDGET_VBOX == (int)R_WIDGET_VBOX, "R_WIDGET_VBOX mismatch");
+_Static_assert((int)GR_R_WIDGET_HBOX == (int)R_WIDGET_HBOX, "R_WIDGET_HBOX mismatch");
+_Static_assert((int)GR_R_WIDGET_TEXT_INPUT == (int)R_WIDGET_TEXT_INPUT, "R_WIDGET_TEXT_INPUT mismatch");
+_Static_assert((int)GR_R_WIDGET_CUSTOM == (int)R_WIDGET_CUSTOM, "R_WIDGET_CUSTOM mismatch");
+_Static_assert((int)GR_R_FONT_REGULAR == (int)R_FONT_REGULAR, "R_FONT_REGULAR mismatch");
+_Static_assert((int)GR_R_FONT_BOLD == (int)R_FONT_BOLD, "R_FONT_BOLD mismatch");
+_Static_assert((int)GR_R_FONT_ITALIC == (int)R_FONT_ITALIC, "R_FONT_ITALIC mismatch");
+_Static_assert((int)GR_R_FONT_BOLD_ITALIC == (int)R_FONT_BOLD_ITALIC, "R_FONT_BOLD_ITALIC mismatch");
+_Static_assert((int)GR_R_EVENT_NONE == (int)R_EVENT_NONE, "R_EVENT_NONE mismatch");
+_Static_assert((int)GR_R_EVENT_MOUSE_MOVE == (int)R_EVENT_MOUSE_MOVE, "R_EVENT_MOUSE_MOVE mismatch");
+_Static_assert((int)GR_R_EVENT_MOUSE_DOWN == (int)R_EVENT_MOUSE_DOWN, "R_EVENT_MOUSE_DOWN mismatch");
+_Static_assert((int)GR_R_EVENT_MOUSE_UP == (int)R_EVENT_MOUSE_UP, "R_EVENT_MOUSE_UP mismatch");
+_Static_assert((int)GR_R_EVENT_MOUSE_WHEEL == (int)R_EVENT_MOUSE_WHEEL, "R_EVENT_MOUSE_WHEEL mismatch");
+_Static_assert((int)GR_R_EVENT_KEY_DOWN == (int)R_EVENT_KEY_DOWN, "R_EVENT_KEY_DOWN mismatch");
+_Static_assert((int)GR_R_EVENT_KEY_UP == (int)R_EVENT_KEY_UP, "R_EVENT_KEY_UP mismatch");
+_Static_assert((int)GR_R_EVENT_TEXT == (int)R_EVENT_TEXT, "R_EVENT_TEXT mismatch");
+_Static_assert(sizeof(GrRInitDesc) == sizeof(RInitDesc), "RInitDesc size mismatch");
+_Static_assert(offsetof(GrRInitDesc, headless) == offsetof(RInitDesc, headless), "RInitDesc.headless offset");
+_Static_assert(offsetof(GrRInitDesc, ui_scale) == offsetof(RInitDesc, ui_scale), "RInitDesc.ui_scale offset");
+_Static_assert(sizeof(GrREvent) == sizeof(REvent), "REvent size mismatch");
+_Static_assert(offsetof(GrREvent, local_x) == offsetof(REvent, local_x), "REvent.local_x offset");
+_Static_assert(offsetof(GrREvent, wheel_x) == offsetof(REvent, wheel_x), "REvent.wheel_x offset");
+_Static_assert(offsetof(GrREvent, codepoint) == offsetof(REvent, codepoint), "REvent.codepoint offset");
+
+static void gr_verify_raven_abi_signatures(GrRavenApi *a) {
+    a->Rinit_ex = Rinit_ex;
+    a->Rshutdown = Rshutdown;
+    a->Rget_version = Rget_version;
+    a->Rdraw_frame = Rdraw_frame;
+    a->Rwait_frame = Rwait_frame;
+    a->Rpoll_events = Rpoll_events;
+    a->Rquit = Rquit;
+    a->Ris_running = Ris_running;
+    a->Rset_vsync = Rset_vsync;
+    a->Rget_ui_scale = Rget_ui_scale;
+    a->Rclipboard_set_text = Rclipboard_set_text;
+    a->Rclipboard_get_text = Rclipboard_get_text;
+    a->Rwindow_create = Rwindow_create;
+    a->Rwindow_destroy = Rwindow_destroy;
+    a->Rwindow_set_content = Rwindow_set_content;
+    a->Rwindow_set_title = Rwindow_set_title;
+    a->Rwindow_get_size = Rwindow_get_size;
+    a->Rwindow_get_scale = Rwindow_get_scale;
+    a->Rwindow_set_min_size = Rwindow_set_min_size;
+    a->Rwindow_minimize = Rwindow_minimize;
+    a->Rwindow_maximize = Rwindow_maximize;
+    a->Rwindow_restore = Rwindow_restore;
+    a->Rwindow_is_maximized = Rwindow_is_maximized;
+    a->Rwindow_begin_move = Rwindow_begin_move;
+    a->Rwindow_set_tab_navigation = Rwindow_set_tab_navigation;
+    a->Rwindow_set_clear_color = Rwindow_set_clear_color;
+    a->Rwindow_request_redraw = Rwindow_request_redraw;
+    a->Rwindow_set_close_callback = Rwindow_set_close_callback;
+    a->Rwindow_set_resize_callback = Rwindow_set_resize_callback;
+    a->Rwindow_get_native_handle = Rwindow_get_native_handle;
+    a->Rwindow_capture = Rwindow_capture;
+    a->Rwidget_create = Rwidget_create;
+    a->Rwidget_destroy = Rwidget_destroy;
+    a->Rwidget_add_child = Rwidget_add_child;
+    a->Rwidget_invalidate = Rwidget_invalidate;
+    a->Rwidget_get_rect = Rwidget_get_rect;
+    a->Rwidget_set_focusable = Rwidget_set_focusable;
+    a->Rwidget_focus = Rwidget_focus;
+    a->Rwidget_set_cursor = Rwidget_set_cursor;
+    a->Rwidget_set_event_callback = Rwidget_set_event_callback;
+    a->Rwidget_set_destroy_callback = Rwidget_set_destroy_callback;
+    a->Rslot_set_padding = Rslot_set_padding;
+    a->Rslot_set_fill = Rslot_set_fill;
+    a->Rslot_set_auto = Rslot_set_auto;
+    a->Rpanel_set_spacing = Rpanel_set_spacing;
+    a->Rbutton_create = Rbutton_create;
+    a->Rbutton_set_clicked_callback = Rbutton_set_clicked_callback;
+    a->Rtext_input_set_text = Rtext_input_set_text;
+    a->Rtext_input_get_text = Rtext_input_get_text;
+    a->Rtext_input_set_placeholder = Rtext_input_set_placeholder;
+    a->Rtext_input_set_committed_callback = Rtext_input_set_committed_callback;
+    a->Rcustom_set_paint_callback = Rcustom_set_paint_callback;
+    a->Rcustom_set_measure_callback = Rcustom_set_measure_callback;
+    a->Rdraw_rect = Rdraw_rect;
+    a->Rdraw_rect_outline = Rdraw_rect_outline;
+    a->Rdraw_shadow = Rdraw_shadow;
+    a->Rdraw_circle = Rdraw_circle;
+    a->Rdraw_line = Rdraw_line;
+    a->Rdraw_image = Rdraw_image;
+    a->Rdraw_text = Rdraw_text;
+    a->Rdraw_glass = Rdraw_glass;
+    a->Rdraw_push_clip_rect = Rdraw_push_clip_rect;
+    a->Rdraw_pop_clip_rect = Rdraw_pop_clip_rect;
+    a->Rfont_create = Rfont_create;
+    a->Rfont_create_from_file = Rfont_create_from_file;
+    a->Rfont_destroy = Rfont_destroy;
+    a->Rfont_get_default = Rfont_get_default;
+    a->Rfont_get_monospace = Rfont_get_monospace;
+    a->Rfont_get_variant = Rfont_get_variant;
+    a->Rfont_set_fallback = Rfont_set_fallback;
+    a->Rfont_measure_text = Rfont_measure_text;
+    a->Rtexture_create = Rtexture_create;
+    a->Rtexture_create_from_svg = Rtexture_create_from_svg;
+    a->Rtexture_create_from_pixels = Rtexture_create_from_pixels;
+    a->Rtexture_update = Rtexture_update;
+    a->Rtexture_destroy = Rtexture_destroy;
+    a->Rtexture_get_size = Rtexture_get_size;
+    a->Rimage_decode = Rimage_decode;
+    a->Rpixels_free = Rpixels_free;
+    a->Rwindow_inject_mouse_move = Rwindow_inject_mouse_move;
+    a->Rwindow_inject_mouse_button = Rwindow_inject_mouse_button;
+    a->Rwindow_inject_mouse_wheel = Rwindow_inject_mouse_wheel;
+    a->Rwindow_inject_key = Rwindow_inject_key;
+    a->Rwindow_inject_text = Rwindow_inject_text;
+}
+#endif
+
+// ============================================================================
+// Bridge global state (16 windows, 1024-event Sans-IO ring, capture buffer)
+// ============================================================================
+
+#define GR_MAX_WINDOWS        16
+#define GR_EVENT_RING_CAP     1024
+#define GR_NAV_URL_SLOTS      16
+#define GR_NAV_URL_MAX        4096
+#define GR_MAX_CLIP_DEPTH     64
+#define GR_MAX_CSTR_BYTES     65536
+#define GR_MAX_PATH_BYTES     4096
+#define GR_MAX_RGBA_BYTES     (64u * 1024u * 1024u)
+#define GR_HANDLE_NONE        0xFFFFFFFFu
+#define GR_SRC_TEX_SLOTS      256
+#define GR_SRC_TEX_MAX_SINGLE (16u * 1024u * 1024u)
+#define GR_SRC_TEX_MAX_TOTAL  (64u * 1024u * 1024u)
+#define GR_MASK_CACHE_SLOTS   256
+#define GR_DEFERRED_TEX_CAP   512
+#define GR_MAX_AFFECT_CLIPS   4
+
+typedef struct {
+    GrRid tex_id;
+    int32_t  w;
+    int32_t  h;
+    uint32_t gen;
+    uint8_t *rgba;
+    size_t   bytes;
+    uint64_t last_use;
+} GrTexSource;
+
+typedef struct {
+    int      active;
+    GrRid src_tex;
+    uint32_t src_gen;
+    int32_t  q_iw;
+    int32_t  q_ih;
+    int      clip_count;
+    int32_t  q_clips[GR_MAX_AFFECT_CLIPS][5];
+    GrRid masked_tex;
+    uint64_t last_use;
+    uint64_t last_frame;
+} GrMaskEntry;
+
+typedef struct {
+    GrRid tex_id;
+    uint64_t retire_frame;
+} GrDeferredTex;
+
+typedef struct {
+    float x;
+    float y;
+    float w;
+    float h;
+    float radius;
+} GrClipEntry;
+
+typedef struct {
+    int              active;
+    int              has_chrome;
+    uint32_t         slot_index;
+    uint32_t         generation;
+    uint32_t         handle;
+    GrRid         window_id;
+    GrRid         canvas_id;
+    GrRid         url_input_id;
+    GrRid         btn_back_id;
+    GrRid         btn_forward_id;
+    GrRid         btn_reload_id;
+    GrDisplayCmd *cmds;
+    size_t           cmd_count;
+    size_t           cmd_cap;
+    uint8_t         *text_buf;
+    size_t           text_len;
+    size_t           text_cap;
+    float            last_canvas_w;
+    float            last_canvas_h;
+} GrWindowSlot;
+
+static struct {
+    int              initialized;
+#ifdef _WIN32
+    HMODULE          lib_handle;
+#else
+    void            *lib_handle;
+#endif
+    GrRavenApi    api;
+    GrWindowSlot  windows[GR_MAX_WINDOWS];
+    GrGfxEvent    ev_ring[GR_EVENT_RING_CAP];
+    uint32_t         ev_head;
+    uint32_t         ev_count;
+    uint32_t         ev_dropped;
+    char             nav_urls[GR_NAV_URL_SLOTS][GR_NAV_URL_MAX];
+    uint32_t         nav_url_lens[GR_NAV_URL_SLOTS];
+    uint32_t         nav_url_seq[GR_NAV_URL_SLOTS];
+    uint32_t         nav_url_next;
+    uint8_t         *pending_capture;
+    size_t           pending_capture_bytes;
+    GrTexSource   src_tex[GR_SRC_TEX_SLOTS];
+    size_t           src_tex_bytes;
+    GrMaskEntry   mask_cache[GR_MASK_CACHE_SLOTS];
+    GrDeferredTex deferred_tex[GR_DEFERRED_TEX_CAP];
+    int              deferred_tex_count;
+    uint64_t         cache_tick;
+    uint64_t         paint_frame_seq;
+} g_gfx;
+
+// Monotonic per-slot generation counters preserved across shutdown/init cycles
+// so stale window handles never collide with newly allocated windows.
+static uint32_t g_slot_gen[GR_MAX_WINDOWS];
+
+// ============================================================================
+// Safe string, color, path, and dynamic library helpers
+// ============================================================================
+
+static void write_i32(int32_t *dst, int32_t v) {
+    if (dst) {
+        memcpy(dst, &v, sizeof(v));
+    }
+}
+
+static void write_u32(uint32_t *dst, uint32_t v) {
+    if (dst) {
+        memcpy(dst, &v, sizeof(v));
+    }
+}
+
+static void write_f32(float *dst, float v) {
+    if (dst) {
+        memcpy(dst, &v, sizeof(v));
+    }
+}
+
+static int rid_valid(GrRid id) {
+    return id != GR_R_INVALID_ID && id != 0;
+}
+
+static int copy_strict_path(GrBytesRo s, char *dst, size_t cap) {
+    if (!s.data || s.len <= 0 || (size_t)s.len >= cap) {
+        return 0;
+    }
+    size_t n = (size_t)s.len;
+    if (memchr(s.data, 0, n) != NULL) {
+        return 0;
+    }
+    memcpy(dst, s.data, n);
+    dst[n] = '\0';
+    return 1;
+}
+
+#ifdef _WIN32
+static int utf8_to_wide(const char *utf8, wchar_t *dst, int dst_cap) {
+    if (!utf8 || !dst || dst_cap <= 0) {
+        return 0;
+    }
+    int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8, -1, dst, dst_cap);
+    return (n > 0 && n <= dst_cap) ? 1 : 0;
+}
+#endif
+
+static void unpack_rgba(uint32_t rgba, float *r, float *g, float *b, float *a) {
+    *r = (float)((rgba >> 24) & 0xFFu) / 255.0f;
+    *g = (float)((rgba >> 16) & 0xFFu) / 255.0f;
+    *b = (float)((rgba >> 8) & 0xFFu) / 255.0f;
+    *a = (float)(rgba & 0xFFu) / 255.0f;
+}
+
+// Copies a Goose byte slice into a NUL-terminated C buffer (stack if < 1024,
+// heap up to GR_MAX_CSTR_BYTES otherwise). Replaces embedded NUL bytes with
+// spaces so C APIs never see truncated garbage or read out of bounds.
+static char *alloc_cstr_from_slice(
+    const uint8_t *data,
+    int64_t        len,
+    char          *stack_buf,
+    size_t         stack_cap,
+    int           *out_heap
+) {
+    *out_heap = 0;
+    if (!data || len <= 0) {
+        stack_buf[0] = '\0';
+        return stack_buf;
+    }
+    size_t n = (size_t)len;
+    if (n > GR_MAX_CSTR_BYTES) {
+        n = GR_MAX_CSTR_BYTES;
+    }
+    char *dst = stack_buf;
+    if (n + 1 > stack_cap) {
+        dst = (char *)malloc(n + 1);
+        if (!dst) {
+            n = stack_cap - 1;
+            dst = stack_buf;
+        } else {
+            *out_heap = 1;
+        }
+    }
+    for (size_t i = 0; i < n; i++) {
+        uint8_t c = data[i];
+        dst[i] = (c == 0) ? ' ' : (char)c;
+    }
+    dst[n] = '\0';
+    return dst;
+}
+
+static int join_path2(char *dst, size_t cap, const char *a, const char *b) {
+    size_t la = strlen(a);
+    size_t lb = strlen(b);
+    int need_sep = (la > 0 && a[la - 1] != '/' && a[la - 1] != '\\') ? 1 : 0;
+    if (la + (size_t)need_sep + lb + 1 > cap) {
+        return 0;
+    }
+    if (la > 0) {
+        memcpy(dst, a, la);
+    }
+    if (need_sep) {
+#ifdef _WIN32
+        dst[la] = '\\';
+#else
+        dst[la] = '/';
+#endif
+    }
+    if (lb > 0) {
+        memcpy(dst + la + (size_t)need_sep, b, lb);
+    }
+    dst[la + (size_t)need_sep + lb] = '\0';
+    return 1;
+}
+
+static int get_exe_dir(char *dst, size_t cap) {
+    if (cap < 2) {
+        return 0;
+    }
+#ifdef _WIN32
+    wchar_t wbuf[GR_MAX_PATH_BYTES];
+    DWORD n = GetModuleFileNameW(NULL, wbuf, GR_MAX_PATH_BYTES);
+    if (n == 0 || n >= GR_MAX_PATH_BYTES) {
+        return 0;
+    }
+    while (n > 0 && wbuf[n - 1] != L'\\' && wbuf[n - 1] != L'/') {
+        n--;
+    }
+    if (n == 0) {
+        return 0;
+    }
+    int u8_len = WideCharToMultiByte(CP_UTF8, 0, wbuf, (int)n, dst, (int)(cap - 1), NULL, NULL);
+    if (u8_len <= 0 || (size_t)u8_len >= cap) {
+        return 0;
+    }
+    dst[u8_len] = '\0';
+    return 1;
+#elif defined(__APPLE__)
+    uint32_t sz = (uint32_t)cap;
+    if (_NSGetExecutablePath(dst, &sz) != 0) {
+        return 0;
+    }
+    size_t n = strlen(dst);
+    while (n > 0 && dst[n - 1] != '/') {
+        n--;
+    }
+    if (n == 0) {
+        return 0;
+    }
+    dst[n] = '\0';
+    return 1;
+#else
+    ssize_t n = readlink("/proc/self/exe", dst, cap - 1);
+    if (n <= 0 || (size_t)n >= cap - 1) {
+        return 0;
+    }
+    while (n > 0 && dst[n - 1] != '/') {
+        n--;
+    }
+    if (n == 0) {
+        return 0;
+    }
+    dst[n] = '\0';
+    return 1;
+#endif
+}
+
+static int try_open_lib(const char *path) {
+    if (!path || path[0] == '\0') {
+        return 0;
+    }
+#ifdef _WIN32
+    wchar_t wpath[GR_MAX_PATH_BYTES];
+    if (!utf8_to_wide(path, wpath, GR_MAX_PATH_BYTES)) {
+        return 0;
+    }
+    HMODULE h = LoadLibraryW(wpath);
+    if (!h) {
+        return 0;
+    }
+    g_gfx.lib_handle = h;
+    return 1;
+#else
+    void *h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+    if (!h) {
+        return 0;
+    }
+    g_gfx.lib_handle = h;
+    return 1;
+#endif
+}
+
+static void close_lib(void) {
+    if (!g_gfx.lib_handle) {
+        return;
+    }
+#ifdef _WIN32
+    FreeLibrary(g_gfx.lib_handle);
+#else
+    dlclose(g_gfx.lib_handle);
+#endif
+    g_gfx.lib_handle = NULL;
+}
+
+static int load_sym_raw(void *fn_ptr_out, const char *name) {
+#ifdef _WIN32
+    FARPROC raw = GetProcAddress(g_gfx.lib_handle, name);
+    if (!raw) {
+        return 0;
+    }
+    _Static_assert(sizeof(FARPROC) == sizeof(void *), "function pointer size mismatch");
+    memcpy(fn_ptr_out, &raw, sizeof(raw));
+    return 1;
+#else
+    void *raw = dlsym(g_gfx.lib_handle, name);
+    if (!raw) {
+        return 0;
+    }
+    memcpy(fn_ptr_out, &raw, sizeof(raw));
+    return 1;
+#endif
+}
+
+#define LOAD_SYM(field)                                  \
+    do {                                                 \
+        if (!load_sym_raw(&g_gfx.api.field, #field)) {   \
+            return 0;                                    \
+        }                                                \
+    } while (0)
+
+static int resolve_all_symbols(void) {
+    memset(&g_gfx.api, 0, sizeof(g_gfx.api));
+
+    LOAD_SYM(Rinit_ex);
+    LOAD_SYM(Rshutdown);
+    LOAD_SYM(Rget_version);
+    LOAD_SYM(Rdraw_frame);
+    LOAD_SYM(Rwait_frame);
+    LOAD_SYM(Rpoll_events);
+    LOAD_SYM(Rquit);
+    LOAD_SYM(Ris_running);
+    LOAD_SYM(Rset_vsync);
+    LOAD_SYM(Rget_ui_scale);
+    LOAD_SYM(Rclipboard_set_text);
+    LOAD_SYM(Rclipboard_get_text);
+
+    LOAD_SYM(Rwindow_create);
+    LOAD_SYM(Rwindow_destroy);
+    LOAD_SYM(Rwindow_set_content);
+    LOAD_SYM(Rwindow_set_title);
+    LOAD_SYM(Rwindow_get_size);
+    LOAD_SYM(Rwindow_get_scale);
+    LOAD_SYM(Rwindow_set_min_size);
+    LOAD_SYM(Rwindow_minimize);
+    LOAD_SYM(Rwindow_maximize);
+    LOAD_SYM(Rwindow_restore);
+    LOAD_SYM(Rwindow_is_maximized);
+    LOAD_SYM(Rwindow_begin_move);
+    LOAD_SYM(Rwindow_set_tab_navigation);
+    LOAD_SYM(Rwindow_set_clear_color);
+    LOAD_SYM(Rwindow_request_redraw);
+    LOAD_SYM(Rwindow_set_close_callback);
+    LOAD_SYM(Rwindow_set_resize_callback);
+    LOAD_SYM(Rwindow_get_native_handle);
+    LOAD_SYM(Rwindow_capture);
+
+    LOAD_SYM(Rwidget_create);
+    LOAD_SYM(Rwidget_destroy);
+    LOAD_SYM(Rwidget_add_child);
+    LOAD_SYM(Rwidget_invalidate);
+    LOAD_SYM(Rwidget_get_rect);
+    LOAD_SYM(Rwidget_set_focusable);
+    LOAD_SYM(Rwidget_focus);
+    LOAD_SYM(Rwidget_set_cursor);
+    LOAD_SYM(Rwidget_set_event_callback);
+    LOAD_SYM(Rwidget_set_destroy_callback);
+    LOAD_SYM(Rslot_set_padding);
+    LOAD_SYM(Rslot_set_fill);
+    LOAD_SYM(Rslot_set_auto);
+    LOAD_SYM(Rpanel_set_spacing);
+    LOAD_SYM(Rbutton_create);
+    LOAD_SYM(Rbutton_set_clicked_callback);
+    LOAD_SYM(Rtext_input_set_text);
+    LOAD_SYM(Rtext_input_get_text);
+    LOAD_SYM(Rtext_input_set_placeholder);
+    LOAD_SYM(Rtext_input_set_committed_callback);
+
+    LOAD_SYM(Rcustom_set_paint_callback);
+    LOAD_SYM(Rcustom_set_measure_callback);
+    LOAD_SYM(Rdraw_rect);
+    LOAD_SYM(Rdraw_rect_outline);
+    LOAD_SYM(Rdraw_shadow);
+    LOAD_SYM(Rdraw_circle);
+    LOAD_SYM(Rdraw_line);
+    LOAD_SYM(Rdraw_image);
+    LOAD_SYM(Rdraw_text);
+    LOAD_SYM(Rdraw_glass);
+    LOAD_SYM(Rdraw_push_clip_rect);
+    LOAD_SYM(Rdraw_pop_clip_rect);
+
+    LOAD_SYM(Rfont_create);
+    LOAD_SYM(Rfont_create_from_file);
+    LOAD_SYM(Rfont_destroy);
+    LOAD_SYM(Rfont_get_default);
+    LOAD_SYM(Rfont_get_monospace);
+    LOAD_SYM(Rfont_get_variant);
+    LOAD_SYM(Rfont_set_fallback);
+    LOAD_SYM(Rfont_measure_text);
+    LOAD_SYM(Rtexture_create);
+    LOAD_SYM(Rtexture_create_from_svg);
+    LOAD_SYM(Rtexture_create_from_pixels);
+    LOAD_SYM(Rtexture_update);
+    LOAD_SYM(Rtexture_destroy);
+    LOAD_SYM(Rtexture_get_size);
+    LOAD_SYM(Rimage_decode);
+    LOAD_SYM(Rpixels_free);
+
+    LOAD_SYM(Rwindow_inject_mouse_move);
+    LOAD_SYM(Rwindow_inject_mouse_button);
+    LOAD_SYM(Rwindow_inject_mouse_wheel);
+    LOAD_SYM(Rwindow_inject_key);
+    LOAD_SYM(Rwindow_inject_text);
+
+    return 1;
+}
+
+#undef LOAD_SYM
+
+static int discover_and_open_raven(const char *explicit_path) {
+    // 1. Explicit path if provided. If explicit_path is non-empty, do not silently fall back.
+    if (explicit_path && explicit_path[0] != '\0') {
+        return try_open_lib(explicit_path);
+    }
+
+    // 2. Environment variable override.
+#ifdef _WIN32
+    {
+        wchar_t wenv[GR_MAX_PATH_BYTES];
+        DWORD elen = GetEnvironmentVariableW(L"RAVEN_LIB_PATH", wenv, GR_MAX_PATH_BYTES);
+        if (elen > 0 && elen < GR_MAX_PATH_BYTES) {
+            HMODULE h = LoadLibraryW(wenv);
+            if (h) {
+                g_gfx.lib_handle = h;
+                return 1;
+            }
+        }
+    }
+#else
+    const char *env_path = getenv("RAVEN_LIB_PATH");
+    if (env_path && env_path[0] != '\0' && try_open_lib(env_path)) {
+        return 1;
+    }
+#endif
+
+#ifdef _WIN32
+    const char *lib_names[] = { "raven.dll", "libraven.dll" };
+    const size_t lib_name_count = 2;
+#elif defined(__APPLE__)
+    const char *lib_names[] = { "libraven.dylib" };
+    const size_t lib_name_count = 1;
+#else
+    const char *lib_names[] = { "libraven.so" };
+    const size_t lib_name_count = 1;
+#endif
+
+    // 3. Executable directory.
+    char exe_dir[GR_MAX_PATH_BYTES];
+    char cand[GR_MAX_PATH_BYTES];
+    if (get_exe_dir(exe_dir, sizeof(exe_dir))) {
+        for (size_t i = 0; i < lib_name_count; i++) {
+            if (join_path2(cand, sizeof(cand), exe_dir, lib_names[i]) && try_open_lib(cand)) {
+                return 1;
+            }
+        }
+    }
+
+    // 4. Relative dev paths in vendor/raven/.
+    const char *dev_dirs[] = { "vendor/raven/bin", "vendor/raven/lib", "vendor/raven" };
+    for (size_t d = 0; d < 3; d++) {
+        for (size_t i = 0; i < lib_name_count; i++) {
+            if (join_path2(cand, sizeof(cand), dev_dirs[d], lib_names[i]) && try_open_lib(cand)) {
+                return 1;
+            }
+        }
+    }
+
+    // 5. Default OS shared library search path.
+    for (size_t i = 0; i < lib_name_count; i++) {
+        if (try_open_lib(lib_names[i])) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+// ============================================================================
+// Event ring buffer and window slot management
+// ============================================================================
+
+static void push_event(GrGfxEvent ev) {
+    if (g_gfx.ev_count == GR_EVENT_RING_CAP) {
+        g_gfx.ev_head = (g_gfx.ev_head + 1u) % GR_EVENT_RING_CAP;
+        g_gfx.ev_dropped++;
+    } else {
+        g_gfx.ev_count++;
+    }
+    uint32_t tail = (g_gfx.ev_head + g_gfx.ev_count - 1u) % GR_EVENT_RING_CAP;
+    g_gfx.ev_ring[tail] = ev;
+}
+
+static void free_slot_buffers(GrWindowSlot *slot) {
+    free(slot->cmds);
+    free(slot->text_buf);
+    slot->cmds = NULL;
+    slot->cmd_count = 0;
+    slot->cmd_cap = 0;
+    slot->text_buf = NULL;
+    slot->text_len = 0;
+    slot->text_cap = 0;
+}
+
+static void reset_slot(GrWindowSlot *slot) {
+    free_slot_buffers(slot);
+    slot->active = 0;
+    slot->has_chrome = 0;
+    slot->handle = GR_HANDLE_NONE;
+    slot->window_id = GR_R_INVALID_ID;
+    slot->canvas_id = GR_R_INVALID_ID;
+    slot->url_input_id = GR_R_INVALID_ID;
+    slot->btn_back_id = GR_R_INVALID_ID;
+    slot->btn_forward_id = GR_R_INVALID_ID;
+    slot->btn_reload_id = GR_R_INVALID_ID;
+    slot->last_canvas_w = 0.0f;
+    slot->last_canvas_h = 0.0f;
+}
+
+static GrWindowSlot *get_slot(uint32_t handle) {
+    if (handle == GR_HANDLE_NONE) {
+        return NULL;
+    }
+    uint32_t idx = handle & 0xFFu;
+    uint32_t gen = handle >> 8;
+    if (idx >= GR_MAX_WINDOWS || gen == 0u) {
+        return NULL;
+    }
+    GrWindowSlot *slot = &g_gfx.windows[idx];
+    if (!slot->active || slot->generation != gen || slot->handle != handle) {
+        return NULL;
+    }
+    return slot;
+}
+
+static GrWindowSlot *alloc_slot(uint32_t *out_handle) {
+    for (uint32_t i = 0; i < GR_MAX_WINDOWS; i++) {
+        if (!g_gfx.windows[i].active) {
+            GrWindowSlot *s = &g_gfx.windows[i];
+            uint32_t next_gen = (g_slot_gen[i] + 1u) & 0xFFFFu;
+            if (next_gen == 0u) {
+                next_gen = 1u;
+            }
+            g_slot_gen[i] = next_gen;
+            reset_slot(s);
+            s->active = 1;
+            s->slot_index = i;
+            s->generation = next_gen;
+            s->handle = (next_gen << 8) | i;
+            *out_handle = s->handle;
+            return s;
+        }
+    }
+    return NULL;
+}
+
+// ============================================================================
+// Raven callbacks -> Sans-IO ring buffer and DisplayList replay
+// ============================================================================
+
+static int on_window_close(GrRid window, void *user_data) {
+    GrWindowSlot *slot = (GrWindowSlot *)user_data;
+    if (slot && slot->active && slot->window_id == window) {
+        GrGfxEvent ev;
+        memset(&ev, 0, sizeof(ev));
+        ev.kind = GR_EV_CLOSE;
+        ev.window_handle = slot->handle;
+        push_event(ev);
+    }
+    // Always return R_FALSE so Goose owns window destruction after reading Close.
+    return GR_R_FALSE;
+}
+
+static void on_window_resize(GrRid window, int width, int height, void *user_data) {
+    GrWindowSlot *slot = (GrWindowSlot *)user_data;
+    if (!slot || !slot->active || slot->window_id != window) {
+        return;
+    }
+    GrGfxEvent ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.kind = GR_EV_RESIZE;
+    ev.window_handle = slot->handle;
+    ev.x = (float)width;
+    ev.y = (float)height;
+    push_event(ev);
+}
+
+static void on_canvas_destroy(GrRid widget, void *user_data) {
+    GrWindowSlot *slot = (GrWindowSlot *)user_data;
+    if (slot && slot->active && slot->canvas_id == widget) {
+        reset_slot(slot);
+    }
+}
+
+static void on_canvas_measure(GrRid widget, float *w, float *h, void *user_data) {
+    (void)widget;
+    (void)user_data;
+    if (w) {
+        *w = 100.0f;
+    }
+    if (h) {
+        *h = 100.0f;
+    }
+}
+
+static int on_canvas_event(GrRid widget, const RavenEventArg *event, void *user_data) {
+    GrWindowSlot *slot = (GrWindowSlot *)user_data;
+    if (!slot || !slot->active || !event || slot->canvas_id != widget) {
+        return GR_R_FALSE;
+    }
+    GrGfxEvent ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.window_handle = slot->handle;
+    ev.modifiers = (uint32_t)event->modifiers;
+
+    switch ((int)event->type) {
+        case GR_R_EVENT_MOUSE_MOVE:
+            ev.kind = GR_EV_MOUSE_MOVE;
+            ev.x = event->local_x;
+            ev.y = event->local_y;
+            ev.dx = event->delta_x;
+            ev.dy = event->delta_y;
+            push_event(ev);
+            return GR_R_TRUE;
+
+        case GR_R_EVENT_MOUSE_DOWN:
+            g_gfx.api.Rwidget_focus(widget);
+            ev.kind = GR_EV_MOUSE_DOWN;
+            ev.x = event->local_x;
+            ev.y = event->local_y;
+            ev.key_or_button = (uint32_t)event->button;
+            ev.clicks_or_flags = (int32_t)event->clicks;
+            push_event(ev);
+            return GR_R_TRUE;
+
+        case GR_R_EVENT_MOUSE_UP:
+            ev.kind = GR_EV_MOUSE_UP;
+            ev.x = event->local_x;
+            ev.y = event->local_y;
+            ev.key_or_button = (uint32_t)event->button;
+            push_event(ev);
+            return GR_R_TRUE;
+
+        case GR_R_EVENT_MOUSE_WHEEL:
+            ev.kind = GR_EV_MOUSE_WHEEL;
+            ev.x = event->local_x;
+            ev.y = event->local_y;
+            ev.dx = event->wheel_x;
+            ev.dy = event->wheel_y;
+            ev.clicks_or_flags = (int32_t)event->wheel_precise;
+            push_event(ev);
+            return GR_R_TRUE;
+
+        case GR_R_EVENT_KEY_DOWN:
+            ev.kind = GR_EV_KEY_DOWN;
+            ev.key_or_button = (uint32_t)event->key;
+            ev.clicks_or_flags = (int32_t)event->repeat;
+            push_event(ev);
+            return GR_R_TRUE;
+
+        case GR_R_EVENT_KEY_UP:
+            ev.kind = GR_EV_KEY_UP;
+            ev.key_or_button = (uint32_t)event->key;
+            push_event(ev);
+            return GR_R_TRUE;
+
+        case GR_R_EVENT_TEXT:
+            ev.kind = GR_EV_TEXT_INPUT;
+            ev.codepoint = (uint32_t)event->codepoint;
+            push_event(ev);
+            return GR_R_TRUE;
+
+        default:
+            return GR_R_FALSE;
+    }
+}
+
+static void on_btn_back(GrRid btn, void *user_data) {
+    GrWindowSlot *slot = (GrWindowSlot *)user_data;
+    if (!slot || !slot->active || slot->btn_back_id != btn) {
+        return;
+    }
+    GrGfxEvent ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.kind = GR_EV_NAV_BACK;
+    ev.window_handle = slot->handle;
+    push_event(ev);
+}
+
+static void on_btn_forward(GrRid btn, void *user_data) {
+    GrWindowSlot *slot = (GrWindowSlot *)user_data;
+    if (!slot || !slot->active || slot->btn_forward_id != btn) {
+        return;
+    }
+    GrGfxEvent ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.kind = GR_EV_NAV_FORWARD;
+    ev.window_handle = slot->handle;
+    push_event(ev);
+}
+
+static void on_btn_reload(GrRid btn, void *user_data) {
+    GrWindowSlot *slot = (GrWindowSlot *)user_data;
+    if (!slot || !slot->active || slot->btn_reload_id != btn) {
+        return;
+    }
+    GrGfxEvent ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.kind = GR_EV_NAV_RELOAD;
+    ev.window_handle = slot->handle;
+    push_event(ev);
+}
+
+static void on_url_committed(GrRid input, const char *text, void *user_data) {
+    GrWindowSlot *slot = (GrWindowSlot *)user_data;
+    if (!slot || !slot->active || !text || slot->url_input_id != input) {
+        return;
+    }
+    uint32_t seq = (g_gfx.nav_url_next == 0u || g_gfx.nav_url_next > 0x7FFFFFFFu)
+        ? 1u
+        : g_gfx.nav_url_next;
+    g_gfx.nav_url_next = (seq == 0x7FFFFFFFu) ? 1u : (seq + 1u);
+    uint32_t url_slot = seq % GR_NAV_URL_SLOTS;
+    size_t n = strlen(text);
+    if (n >= GR_NAV_URL_MAX) {
+        n = GR_NAV_URL_MAX - 1;
+        while (n > 0 && (((uint8_t)text[n]) & 0xC0u) == 0x80u) {
+            n--;
+        }
+    }
+    memcpy(g_gfx.nav_urls[url_slot], text, n);
+    g_gfx.nav_urls[url_slot][n] = '\0';
+    g_gfx.nav_url_lens[url_slot] = (uint32_t)n;
+    g_gfx.nav_url_seq[url_slot] = seq;
+
+    GrGfxEvent ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.kind = GR_EV_NAV_URL;
+    ev.window_handle = slot->handle;
+    ev.clicks_or_flags = (int32_t)seq;
+    push_event(ev);
+}
+
+// ============================================================================
+// Rounded-corner clip masking cache (bounded RGBA retention + LRU SDF textures)
+// ============================================================================
+
+static float gr_fabsf(float x) {
+    return (x < 0.0f) ? -x : x;
+}
+
+static float gr_sqrtf(float x) {
+    if (x <= 0.0f) {
+        return 0.0f;
+    }
+    uint32_t bits = 0;
+    memcpy(&bits, &x, sizeof(bits));
+    bits = 0x1fbd1df5u + (bits >> 1);
+    float y = 0.0f;
+    memcpy(&y, &bits, sizeof(y));
+    y = 0.5f * (y + x / y);
+    y = 0.5f * (y + x / y);
+    y = 0.5f * (y + x / y);
+    return y;
+}
+
+static int32_t gr_q_halfpx(float v) {
+    float s = v * 2.0f;
+    if (s > 1000000.0f) { return 1000000; }
+    if (s < -1000000.0f) { return -1000000; }
+    return (int32_t)((s >= 0.0f) ? (s + 0.5f) : (s - 0.5f));
+}
+
+static void deferred_tex_flush(int force_all) {
+    int dst = 0;
+    for (int i = 0; i < g_gfx.deferred_tex_count; i++) {
+        GrDeferredTex dt = g_gfx.deferred_tex[i];
+        int ready = force_all || (g_gfx.paint_frame_seq >= dt.retire_frame + 2u);
+        if (ready) {
+            if (rid_valid(dt.tex_id)) {
+                g_gfx.api.Rtexture_destroy(dt.tex_id);
+            }
+        } else {
+            g_gfx.deferred_tex[dst++] = dt;
+        }
+    }
+    g_gfx.deferred_tex_count = dst;
+}
+
+static int deferred_tex_has_capacity(void) {
+    if (g_gfx.deferred_tex_count < GR_DEFERRED_TEX_CAP) {
+        return 1;
+    }
+    for (int i = 0; i < g_gfx.deferred_tex_count; i++) {
+        if (g_gfx.deferred_tex[i].retire_frame < g_gfx.paint_frame_seq) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int deferred_tex_enqueue(GrRid tex_id) {
+    if (!rid_valid(tex_id)) {
+        return 0;
+    }
+    if (g_gfx.deferred_tex_count >= GR_DEFERRED_TEX_CAP) {
+        deferred_tex_flush(0);
+    }
+    if (g_gfx.deferred_tex_count >= GR_DEFERRED_TEX_CAP) {
+        // Queue saturated with recent-frame textures: reclaim oldest entry that
+        // is at least 1 frame old before failing closed.
+        int victim = -1;
+        for (int i = 0; i < g_gfx.deferred_tex_count; i++) {
+            if (g_gfx.deferred_tex[i].retire_frame < g_gfx.paint_frame_seq) {
+                victim = i;
+                break;
+            }
+        }
+        if (victim >= 0) {
+            g_gfx.api.Rtexture_destroy(g_gfx.deferred_tex[victim].tex_id);
+            g_gfx.deferred_tex[victim] = g_gfx.deferred_tex[g_gfx.deferred_tex_count - 1];
+            g_gfx.deferred_tex_count--;
+        } else {
+            g_gfx.api.Rtexture_destroy(tex_id);
+            return 0;
+        }
+    }
+    g_gfx.deferred_tex[g_gfx.deferred_tex_count].tex_id = tex_id;
+    g_gfx.deferred_tex[g_gfx.deferred_tex_count].retire_frame = g_gfx.paint_frame_seq;
+    g_gfx.deferred_tex_count++;
+    return 1;
+}
+
+static void mask_cache_invalidate_tex(GrRid tex_id) {
+    for (int i = 0; i < GR_MASK_CACHE_SLOTS; i++) {
+        if (g_gfx.mask_cache[i].active && g_gfx.mask_cache[i].src_tex == tex_id) {
+            if (rid_valid(g_gfx.mask_cache[i].masked_tex)) {
+                deferred_tex_enqueue(g_gfx.mask_cache[i].masked_tex);
+            }
+            memset(&g_gfx.mask_cache[i], 0, sizeof(g_gfx.mask_cache[i]));
+        }
+    }
+}
+
+static void tex_src_free_slot(GrTexSource *slot) {
+    if (!slot || !slot->rgba) {
+        return;
+    }
+    if (rid_valid(slot->tex_id)) {
+        mask_cache_invalidate_tex(slot->tex_id);
+    }
+    free(slot->rgba);
+    if (g_gfx.src_tex_bytes >= slot->bytes) {
+        g_gfx.src_tex_bytes -= slot->bytes;
+    } else {
+        g_gfx.src_tex_bytes = 0;
+    }
+    memset(slot, 0, sizeof(*slot));
+}
+
+static GrTexSource *tex_src_find(GrRid tex_id) {
+    if (!rid_valid(tex_id)) {
+        return NULL;
+    }
+    for (int i = 0; i < GR_SRC_TEX_SLOTS; i++) {
+        if (g_gfx.src_tex[i].rgba && g_gfx.src_tex[i].tex_id == tex_id) {
+            g_gfx.src_tex[i].last_use = ++g_gfx.cache_tick;
+            return &g_gfx.src_tex[i];
+        }
+    }
+    return NULL;
+}
+
+static void tex_src_evict_lru(void) {
+    int victim = -1;
+    uint64_t oldest = UINT64_MAX;
+    for (int i = 0; i < GR_SRC_TEX_SLOTS; i++) {
+        if (g_gfx.src_tex[i].rgba && g_gfx.src_tex[i].last_use < oldest) {
+            oldest = g_gfx.src_tex[i].last_use;
+            victim = i;
+        }
+    }
+    if (victim >= 0) {
+        tex_src_free_slot(&g_gfx.src_tex[victim]);
+    }
+}
+
+static void tex_src_store(GrRid tex_id, const uint8_t *rgba, int32_t w, int32_t h) {
+    if (!rid_valid(tex_id) || !rgba || w <= 0 || h <= 0) {
+        return;
+    }
+    uint64_t bytes = (uint64_t)(uint32_t)w * (uint64_t)(uint32_t)h * 4u;
+    if (bytes == 0 || bytes > GR_SRC_TEX_MAX_SINGLE) {
+        return;
+    }
+
+    GrTexSource *existing = tex_src_find(tex_id);
+    uint32_t next_gen = 1u;
+    if (existing) {
+        next_gen = existing->gen + 1u;
+        if (next_gen == 0u) { next_gen = 1u; }
+        tex_src_free_slot(existing);
+    }
+
+    while (g_gfx.src_tex_bytes + (size_t)bytes > GR_SRC_TEX_MAX_TOTAL) {
+        size_t before = g_gfx.src_tex_bytes;
+        tex_src_evict_lru();
+        if (g_gfx.src_tex_bytes >= before) {
+            return;
+        }
+    }
+
+    GrTexSource *dst = NULL;
+    for (int i = 0; i < GR_SRC_TEX_SLOTS; i++) {
+        if (!g_gfx.src_tex[i].rgba) {
+            dst = &g_gfx.src_tex[i];
+            break;
+        }
+    }
+    if (!dst) {
+        tex_src_evict_lru();
+        for (int i = 0; i < GR_SRC_TEX_SLOTS; i++) {
+            if (!g_gfx.src_tex[i].rgba) {
+                dst = &g_gfx.src_tex[i];
+                break;
+            }
+        }
+    }
+    if (!dst) {
+        return;
+    }
+
+    uint8_t *copy = (uint8_t *)malloc((size_t)bytes);
+    if (!copy) {
+        return;
+    }
+    memcpy(copy, rgba, (size_t)bytes);
+    dst->tex_id = tex_id;
+    dst->w = w;
+    dst->h = h;
+    dst->gen = next_gen;
+    dst->rgba = copy;
+    dst->bytes = (size_t)bytes;
+    dst->last_use = ++g_gfx.cache_tick;
+    g_gfx.src_tex_bytes += (size_t)bytes;
+}
+
+static void tex_src_remove(GrRid tex_id) {
+    if (!rid_valid(tex_id)) {
+        return;
+    }
+    mask_cache_invalidate_tex(tex_id);
+    for (int i = 0; i < GR_SRC_TEX_SLOTS; i++) {
+        if (g_gfx.src_tex[i].rgba && g_gfx.src_tex[i].tex_id == tex_id) {
+            tex_src_free_slot(&g_gfx.src_tex[i]);
+            return;
+        }
+    }
+}
+
+static void tex_cache_shutdown(void) {
+    deferred_tex_flush(1);
+    for (int i = 0; i < GR_MASK_CACHE_SLOTS; i++) {
+        if (g_gfx.mask_cache[i].active && rid_valid(g_gfx.mask_cache[i].masked_tex)) {
+            g_gfx.api.Rtexture_destroy(g_gfx.mask_cache[i].masked_tex);
+        }
+        memset(&g_gfx.mask_cache[i], 0, sizeof(g_gfx.mask_cache[i]));
+    }
+    for (int i = 0; i < GR_SRC_TEX_SLOTS; i++) {
+        if (g_gfx.src_tex[i].rgba) {
+            free(g_gfx.src_tex[i].rgba);
+        }
+        memset(&g_gfx.src_tex[i], 0, sizeof(g_gfx.src_tex[i]));
+    }
+    g_gfx.src_tex_bytes = 0;
+}
+
+static void sample_rgba_bilinear(
+    const uint8_t *src,
+    int            sw,
+    int            sh,
+    float          u,
+    float          v,
+    uint8_t        out[4]
+) {
+    float fx = u * (float)sw - 0.5f;
+    float fy = v * (float)sh - 0.5f;
+    int x0 = (int)(fx >= 0.0f ? fx : (fx - 1.0f));
+    int y0 = (int)(fy >= 0.0f ? fy : (fy - 1.0f));
+    float tx = fx - (float)x0;
+    float ty = fy - (float)y0;
+    if (tx < 0.0f) { tx = 0.0f; }
+    if (tx > 1.0f) { tx = 1.0f; }
+    if (ty < 0.0f) { ty = 0.0f; }
+    if (ty > 1.0f) { ty = 1.0f; }
+    int x1 = x0 + 1;
+    int y1 = y0 + 1;
+    if (x0 < 0) { x0 = 0; }
+    if (x0 >= sw) { x0 = sw - 1; }
+    if (x1 < 0) { x1 = 0; }
+    if (x1 >= sw) { x1 = sw - 1; }
+    if (y0 < 0) { y0 = 0; }
+    if (y0 >= sh) { y0 = sh - 1; }
+    if (y1 < 0) { y1 = 0; }
+    if (y1 >= sh) { y1 = sh - 1; }
+
+    const uint8_t *p00 = src + ((size_t)y0 * (size_t)sw + (size_t)x0) * 4u;
+    const uint8_t *p10 = src + ((size_t)y0 * (size_t)sw + (size_t)x1) * 4u;
+    const uint8_t *p01 = src + ((size_t)y1 * (size_t)sw + (size_t)x0) * 4u;
+    const uint8_t *p11 = src + ((size_t)y1 * (size_t)sw + (size_t)x1) * 4u;
+
+    float w00 = (1.0f - tx) * (1.0f - ty);
+    float w10 = tx * (1.0f - ty);
+    float w01 = (1.0f - tx) * ty;
+    float w11 = tx * ty;
+    float a00 = (float)p00[3] * w00;
+    float a10 = (float)p10[3] * w10;
+    float a01 = (float)p01[3] * w01;
+    float a11 = (float)p11[3] * w11;
+    float sum_a = a00 + a10 + a01 + a11;
+    if (sum_a > 0.001f) {
+        float inv_a = 1.0f / sum_a;
+        for (int ch = 0; ch < 3; ch++) {
+            float val = (p00[ch] * a00 + p10[ch] * a10 + p01[ch] * a01 + p11[ch] * a11) * inv_a + 0.5f;
+            if (val < 0.0f) { val = 0.0f; }
+            if (val > 255.0f) { val = 255.0f; }
+            out[ch] = (uint8_t)val;
+        }
+    } else {
+        out[0] = 0;
+        out[1] = 0;
+        out[2] = 0;
+    }
+    float aval = sum_a + 0.5f;
+    if (aval < 0.0f) { aval = 0.0f; }
+    if (aval > 255.0f) { aval = 255.0f; }
+    out[3] = (uint8_t)aval;
+}
+
+static GrRid resolve_rounded_clipped_image(
+    GrRid              tex_id,
+    float                 ix,
+    float                 iy,
+    float                 iw,
+    float                 ih,
+    const GrClipEntry *clips,
+    int                   clip_depth
+) {
+    if (iw <= 0.0f || ih <= 0.0f) {
+        return GR_R_INVALID_ID;
+    }
+
+    float rel[GR_MAX_AFFECT_CLIPS][5];
+    int32_t q_clips[GR_MAX_AFFECT_CLIPS][5];
+    int affect_count = 0;
+
+    for (int i = 0; i < clip_depth; i++) {
+        float cr = clips[i].radius;
+        if (cr <= 0.25f) {
+            continue;
+        }
+        float rx = clips[i].x - ix;
+        float ry = clips[i].y - iy;
+        float rw = clips[i].w;
+        float rh = clips[i].h;
+        // Skip rounded clip if the image lies completely inside either non-corner band.
+        if ((rx + cr <= 0.0f && rx + rw - cr >= iw)
+            || (ry + cr <= 0.0f && ry + rh - cr >= ih))
+        {
+            continue;
+        }
+        if (affect_count < GR_MAX_AFFECT_CLIPS) {
+            rel[affect_count][0] = rx;
+            rel[affect_count][1] = ry;
+            rel[affect_count][2] = rw;
+            rel[affect_count][3] = rh;
+            rel[affect_count][4] = cr;
+            q_clips[affect_count][0] = gr_q_halfpx(rx);
+            q_clips[affect_count][1] = gr_q_halfpx(ry);
+            q_clips[affect_count][2] = gr_q_halfpx(rw);
+            q_clips[affect_count][3] = gr_q_halfpx(rh);
+            q_clips[affect_count][4] = gr_q_halfpx(cr);
+            affect_count++;
+        }
+    }
+
+    if (affect_count == 0) {
+        return tex_id;
+    }
+
+    GrTexSource *src = tex_src_find(tex_id);
+    if (!src) {
+        return tex_id;
+    }
+
+    int32_t q_iw = gr_q_halfpx(iw);
+    int32_t q_ih = gr_q_halfpx(ih);
+
+    for (int i = 0; i < GR_MASK_CACHE_SLOTS; i++) {
+        GrMaskEntry *e = &g_gfx.mask_cache[i];
+        if (!e->active || e->src_tex != tex_id || e->src_gen != src->gen
+            || e->q_iw != q_iw || e->q_ih != q_ih || e->clip_count != affect_count)
+        {
+            continue;
+        }
+        int match = 1;
+        for (int k = 0; k < affect_count; k++) {
+            if (memcmp(e->q_clips[k], q_clips[k], sizeof(q_clips[k])) != 0) {
+                match = 0;
+                break;
+            }
+        }
+        if (match) {
+            e->last_use = ++g_gfx.cache_tick;
+            e->last_frame = g_gfx.paint_frame_seq;
+            return e->masked_tex;
+        }
+    }
+
+    int slot_idx = -1;
+    uint64_t oldest = UINT64_MAX;
+    for (int i = 0; i < GR_MASK_CACHE_SLOTS; i++) {
+        if (!g_gfx.mask_cache[i].active) {
+            slot_idx = i;
+            break;
+        }
+        // Never evict a texture already referenced in the current paint pass.
+        if (g_gfx.mask_cache[i].last_frame < g_gfx.paint_frame_seq
+            && g_gfx.mask_cache[i].last_use < oldest)
+        {
+            oldest = g_gfx.mask_cache[i].last_use;
+            slot_idx = i;
+        }
+    }
+    if (slot_idx < 0 && !deferred_tex_has_capacity()) {
+        // Both cache and deferred retirement queue are saturated with current-frame
+        // textures: fall back to the unmasked source texture without allocating.
+        return tex_id;
+    }
+
+    int target_w = (int)(iw * 2.0f + 0.5f);
+    int target_h = (int)(ih * 2.0f + 0.5f);
+    if (target_w < 16) { target_w = 16; }
+    if (target_h < 16) { target_h = 16; }
+    if (target_w > 1024) { target_w = 1024; }
+    if (target_h > 1024) { target_h = 1024; }
+
+    int out_w = (src->w >= target_w && src->w <= 512) ? (int)src->w : target_w;
+    int out_h = (src->h >= target_h && src->h <= 512) ? (int)src->h : target_h;
+    size_t dst_bytes = (size_t)out_w * (size_t)out_h * 4u;
+    uint8_t *dst = (uint8_t *)malloc(dst_bytes);
+    if (!dst) {
+        return tex_id;
+    }
+
+    int same_size = (out_w == (int)src->w && out_h == (int)src->h);
+    float inv_ow = 1.0f / (float)out_w;
+    float inv_oh = 1.0f / (float)out_h;
+
+    for (int py = 0; py < out_h; py++) {
+        float v = ((float)py + 0.5f) * inv_oh;
+        float ly = v * ih;
+        uint8_t *row_dst = dst + (size_t)py * (size_t)out_w * 4u;
+        const uint8_t *row_src = same_size ? (src->rgba + (size_t)py * (size_t)out_w * 4u) : NULL;
+
+        for (int px = 0; px < out_w; px++) {
+            float u = ((float)px + 0.5f) * inv_ow;
+            float lx = u * iw;
+
+            float cov = 1.0f;
+            for (int k = 0; k < affect_count; k++) {
+                float hw = rel[k][2] * 0.5f;
+                float hh = rel[k][3] * 0.5f;
+                float rr = rel[k][4];
+                float dx = gr_fabsf(lx - (rel[k][0] + hw)) - (hw - rr);
+                float dy = gr_fabsf(ly - (rel[k][1] + hh)) - (hh - rr);
+                float sd = 0.0f;
+                if (dx > 0.0f && dy > 0.0f) {
+                    sd = gr_sqrtf(dx * dx + dy * dy) - rr;
+                } else {
+                    sd = ((dx > dy) ? dx : dy) - rr;
+                }
+                float c = 0.5f - sd;
+                if (c <= 0.0f) {
+                    cov = 0.0f;
+                    break;
+                }
+                if (c < 1.0f) {
+                    cov *= c;
+                }
+            }
+
+            uint8_t rgba_px[4];
+            if (same_size) {
+                const uint8_t *sp = row_src + (size_t)px * 4u;
+                rgba_px[0] = sp[0];
+                rgba_px[1] = sp[1];
+                rgba_px[2] = sp[2];
+                rgba_px[3] = sp[3];
+            } else {
+                sample_rgba_bilinear(src->rgba, (int)src->w, (int)src->h, u, v, rgba_px);
+            }
+
+            if (cov < 1.0f) {
+                float na = (float)rgba_px[3] * cov + 0.5f;
+                if (na < 0.0f) { na = 0.0f; }
+                if (na > 255.0f) { na = 255.0f; }
+                rgba_px[3] = (uint8_t)na;
+            }
+
+            uint8_t *dp = row_dst + (size_t)px * 4u;
+            dp[0] = rgba_px[0];
+            dp[1] = rgba_px[1];
+            dp[2] = rgba_px[2];
+            dp[3] = rgba_px[3];
+        }
+    }
+
+    GrRid masked = g_gfx.api.Rtexture_create_from_pixels(dst, out_w, out_h);
+    free(dst);
+    if (!rid_valid(masked)) {
+        return tex_id;
+    }
+
+    if (slot_idx >= 0) {
+        GrMaskEntry *e = &g_gfx.mask_cache[slot_idx];
+        if (e->active && rid_valid(e->masked_tex)) {
+            (void)deferred_tex_enqueue(e->masked_tex);
+        }
+        e->active = 1;
+        e->src_tex = tex_id;
+        e->src_gen = src->gen;
+        e->q_iw = q_iw;
+        e->q_ih = q_ih;
+        e->clip_count = affect_count;
+        for (int k = 0; k < affect_count; k++) {
+            memcpy(e->q_clips[k], q_clips[k], sizeof(q_clips[k]));
+        }
+        e->masked_tex = masked;
+        e->last_use = ++g_gfx.cache_tick;
+        e->last_frame = g_gfx.paint_frame_seq;
+    } else {
+        // All cache slots are active in this single frame: draw `masked` now
+        // and retire it safely once subsequent frames complete; fall back to
+        // `tex_id` if retirement cannot be deferred without destroying `masked`.
+        if (!deferred_tex_enqueue(masked)) {
+            return tex_id;
+        }
+    }
+    return masked;
+}
+
+static void draw_rect_with_rounded_clips(
+    GrRPainter        *painter,
+    const GrDisplayCmd *c,
+    float                 r,
+    float                 g,
+    float                 b,
+    float                 a,
+    const GrClipEntry *clips,
+    int                   clip_depth
+) {
+    int ridx = -1;
+    for (int i = clip_depth - 1; i >= 0; i--) {
+        if (clips[i].radius > 0.25f) {
+            ridx = i;
+            break;
+        }
+    }
+    if (ridx < 0) {
+        g_gfx.api.Rdraw_rect(painter, c->x, c->y, c->w, c->h, c->p0, r, g, b, a);
+        return;
+    }
+
+    const GrClipEntry *cl = &clips[ridx];
+    float ix0 = (c->x > cl->x) ? c->x : cl->x;
+    float iy0 = (c->y > cl->y) ? c->y : cl->y;
+    float ix1 = ((c->x + c->w) < (cl->x + cl->w)) ? (c->x + c->w) : (cl->x + cl->w);
+    float iy1 = ((c->y + c->h) < (cl->y + cl->h)) ? (c->y + c->h) : (cl->y + cl->h);
+    float iw = ix1 - ix0;
+    float ih = iy1 - iy0;
+    if (iw <= 0.0f || ih <= 0.0f) {
+        return;
+    }
+
+    float cr = cl->radius;
+    // Fast path: rect lies completely inside the non-corner cross of the rounded clip.
+    if ((ix0 >= cl->x + cr && ix1 <= cl->x + cl->w - cr)
+        || (iy0 >= cl->y + cr && iy1 <= cl->y + cl->h - cr))
+    {
+        g_gfx.api.Rdraw_rect(painter, c->x, c->y, c->w, c->h, c->p0, r, g, b, a);
+        return;
+    }
+
+    // Exact GPU intersection of a sharp child rect with a rounded clip:
+    // scissor to the child's clamped bounds and draw the rounded clip shape.
+    if (c->p0 < 0.25f) {
+        g_gfx.api.Rdraw_push_clip_rect(painter, ix0, iy0, iw, ih);
+        g_gfx.api.Rdraw_rect(painter, cl->x, cl->y, cl->w, cl->h, cr, r, g, b, a);
+        g_gfx.api.Rdraw_pop_clip_rect(painter);
+        return;
+    }
+
+    int flush_l = (ix0 <= cl->x + 0.5f);
+    int flush_r = (ix1 >= cl->x + cl->w - 0.5f);
+    int flush_t = (iy0 <= cl->y + 0.5f);
+    int flush_b = (iy1 >= cl->y + cl->h - 0.5f);
+    if (flush_l && flush_r && flush_t && flush_b) {
+        float eff_r = (c->p0 > cr) ? c->p0 : cr;
+        g_gfx.api.Rdraw_rect(painter, ix0, iy0, iw, ih, eff_r, r, g, b, a);
+        return;
+    }
+    g_gfx.api.Rdraw_rect(painter, c->x, c->y, c->w, c->h, c->p0, r, g, b, a);
+}
+
+static void on_canvas_paint(
+    GrRid       widget,
+    GrRPainter *painter,
+    float          width,
+    float          height,
+    void          *user_data
+) {
+    GrWindowSlot *slot = (GrWindowSlot *)user_data;
+    if (!slot || !slot->active || !painter || slot->canvas_id != widget) {
+        return;
+    }
+    slot->last_canvas_w = width;
+    slot->last_canvas_h = height;
+    g_gfx.paint_frame_seq++;
+    deferred_tex_flush(0);
+
+    GrClipEntry clip_stack[GR_MAX_CLIP_DEPTH];
+    int clip_depth = 0;
+    int rounded_clip_count = 0;
+    char text_stack[1024];
+
+    for (size_t i = 0; i < slot->cmd_count; i++) {
+        const GrDisplayCmd *c = &slot->cmds[i];
+        float r, g, b, a;
+        unpack_rgba(c->rgba, &r, &g, &b, &a);
+
+        switch (c->kind) {
+            case GR_CMD_RECT:
+                if (rounded_clip_count > 0) {
+                    draw_rect_with_rounded_clips(painter, c, r, g, b, a, clip_stack, clip_depth);
+                } else {
+                    g_gfx.api.Rdraw_rect(painter, c->x, c->y, c->w, c->h, c->p0, r, g, b, a);
+                }
+                break;
+
+            case GR_CMD_RECT_OUTLINE:
+                g_gfx.api.Rdraw_rect_outline(painter, c->x, c->y, c->w, c->h, c->p0, c->p1, r, g, b, a);
+                break;
+
+            case GR_CMD_SHADOW:
+                g_gfx.api.Rdraw_shadow(painter, c->x, c->y, c->w, c->h, c->p0, c->p1, r, g, b, a);
+                break;
+
+            case GR_CMD_LINE:
+                g_gfx.api.Rdraw_line(painter, c->x, c->y, c->w, c->h, c->p1, r, g, b, a);
+                break;
+
+            case GR_CMD_CIRCLE:
+                g_gfx.api.Rdraw_circle(painter, c->x, c->y, c->p0, r, g, b, a);
+                break;
+
+            case GR_CMD_TEXT: {
+                if (c->text_len == 0) {
+                    break;
+                }
+                size_t ts = (size_t)c->text_start;
+                size_t tl = (size_t)c->text_len;
+                if (ts > slot->text_len || tl > slot->text_len - ts) {
+                    break;
+                }
+                int heap_used = 0;
+                char *str = alloc_cstr_from_slice(
+                    slot->text_buf + ts,
+                    (int64_t)tl,
+                    text_stack,
+                    sizeof(text_stack),
+                    &heap_used
+                );
+                GrRid font = (c->resource_id == 0) ? GR_R_INVALID_ID : (GrRid)c->resource_id;
+                g_gfx.api.Rdraw_text(painter, font, c->p1, c->x, c->y, str, r, g, b, a);
+                if (heap_used) {
+                    free(str);
+                }
+                break;
+            }
+
+            case GR_CMD_IMAGE:
+                if (c->resource_id != 0 && c->resource_id != GR_R_INVALID_ID) {
+                    GrRid draw_tex = (GrRid)c->resource_id;
+                    if (rounded_clip_count > 0) {
+                        draw_tex = resolve_rounded_clipped_image(
+                            draw_tex,
+                            c->x,
+                            c->y,
+                            c->w,
+                            c->h,
+                            clip_stack,
+                            clip_depth
+                        );
+                    }
+                    if (rid_valid(draw_tex)) {
+                        g_gfx.api.Rdraw_image(
+                            painter,
+                            draw_tex,
+                            c->x,
+                            c->y,
+                            c->w,
+                            c->h,
+                            r,
+                            g,
+                            b,
+                            a
+                        );
+                    }
+                }
+                break;
+
+            case GR_CMD_GLASS:
+                g_gfx.api.Rdraw_glass(painter, c->x, c->y, c->w, c->h, c->p0, r, g, b, a);
+                break;
+
+            case GR_CMD_PUSH_CLIP:
+                if (clip_depth < GR_MAX_CLIP_DEPTH) {
+                    float cr = (c->p0 > 0.0f) ? c->p0 : 0.0f;
+                    float min_dim = (c->w < c->h) ? c->w : c->h;
+                    float max_r = (min_dim > 0.0f) ? (min_dim * 0.5f) : 0.0f;
+                    if (cr > max_r) { cr = max_r; }
+                    clip_stack[clip_depth].x = c->x;
+                    clip_stack[clip_depth].y = c->y;
+                    clip_stack[clip_depth].w = c->w;
+                    clip_stack[clip_depth].h = c->h;
+                    clip_stack[clip_depth].radius = cr;
+                    if (cr > 0.25f) {
+                        rounded_clip_count++;
+                    }
+                    g_gfx.api.Rdraw_push_clip_rect(painter, c->x, c->y, c->w, c->h);
+                    clip_depth++;
+                }
+                break;
+
+            case GR_CMD_POP_CLIP:
+                if (clip_depth > 0) {
+                    clip_depth--;
+                    if (clip_stack[clip_depth].radius > 0.25f && rounded_clip_count > 0) {
+                        rounded_clip_count--;
+                    }
+                    g_gfx.api.Rdraw_pop_clip_rect(painter);
+                }
+                break;
+
+            default:
+                break;
+        }
+    }
+
+    while (clip_depth > 0) {
+        g_gfx.api.Rdraw_pop_clip_rect(painter);
+        clip_depth--;
+    }
+}
+
+// ============================================================================
+// Exported C ABI for Goose (`raven.goose` and `shell.goose`)
+// ============================================================================
+
+static RavenBackendArg map_backend(int32_t b) {
+    switch (b) {
+        case 1: return (RavenBackendArg)GR_R_BACKEND_VULKAN;
+        case 2: return (RavenBackendArg)GR_R_BACKEND_NULL;
+        case 3: return (RavenBackendArg)GR_R_BACKEND_METAL;
+        default: return (RavenBackendArg)GR_R_BACKEND_DEFAULT;
+    }
+}
+
+int32_t goose_raven_init(
+    int32_t      backend,
+    int32_t      headless,
+    int32_t      disable_vsync,
+    int32_t      disable_render_thread,
+    float        ui_scale,
+    GrBytesRo lib_path
+) {
+    if (g_gfx.initialized) {
+        return GR_GFX_ERR_ALREADY_INIT;
+    }
+    if (lib_path.len < 0 || (lib_path.len > 0 && !lib_path.data)) {
+        return GR_GFX_ERR_INVALID_ARG;
+    }
+    char path_buf[GR_MAX_PATH_BYTES];
+    const char *explicit_path = "";
+    if (lib_path.len > 0) {
+        if (!copy_strict_path(lib_path, path_buf, sizeof(path_buf))) {
+            return GR_GFX_ERR_INVALID_ARG;
+        }
+        explicit_path = path_buf;
+    }
+    if (!discover_and_open_raven(explicit_path)) {
+        return GR_GFX_ERR_LIB_NOT_FOUND;
+    }
+
+    if (!resolve_all_symbols()) {
+        close_lib();
+        memset(&g_gfx.api, 0, sizeof(g_gfx.api));
+        return GR_GFX_ERR_SYMBOL_MISSING;
+    }
+
+    RavenInitDescArg desc;
+    memset(&desc, 0, sizeof(desc));
+    desc.backend = map_backend(backend);
+    desc.app_name = "goose-raven";
+    desc.headless = headless ? GR_R_TRUE : GR_R_FALSE;
+    desc.disable_vsync = disable_vsync ? GR_R_TRUE : GR_R_FALSE;
+    desc.disable_render_thread = disable_render_thread ? GR_R_TRUE : GR_R_FALSE;
+    desc.ui_scale = ui_scale;
+
+    if (!g_gfx.api.Rinit_ex(&desc)) {
+        close_lib();
+        memset(&g_gfx.api, 0, sizeof(g_gfx.api));
+        return GR_GFX_ERR_INIT_FAILED;
+    }
+
+    for (uint32_t i = 0; i < GR_MAX_WINDOWS; i++) {
+        g_gfx.windows[i].active = 0;
+        g_gfx.windows[i].handle = GR_HANDLE_NONE;
+        g_gfx.windows[i].cmds = NULL;
+        g_gfx.windows[i].text_buf = NULL;
+    }
+    g_gfx.ev_head = 0;
+    g_gfx.ev_count = 0;
+    g_gfx.ev_dropped = 0;
+    memset(g_gfx.nav_url_lens, 0, sizeof(g_gfx.nav_url_lens));
+    memset(g_gfx.nav_url_seq, 0, sizeof(g_gfx.nav_url_seq));
+    g_gfx.nav_url_next = 1u;
+    g_gfx.pending_capture = NULL;
+    g_gfx.pending_capture_bytes = 0;
+    g_gfx.initialized = 1;
+
+#ifdef GOOSE_RAVEN_ABI_CHECK
+    (void)gr_verify_raven_abi_signatures;
+#endif
+    return GR_GFX_OK;
+}
+
+void goose_raven_capture_discard(void) {
+    if (g_gfx.pending_capture && g_gfx.initialized) {
+        g_gfx.api.Rpixels_free(g_gfx.pending_capture);
+    }
+    g_gfx.pending_capture = NULL;
+    g_gfx.pending_capture_bytes = 0;
+}
+
+void goose_raven_shutdown(void) {
+    if (!g_gfx.initialized) {
+        return;
+    }
+    goose_raven_capture_discard();
+    tex_cache_shutdown();
+    for (uint32_t i = 0; i < GR_MAX_WINDOWS; i++) {
+        if (g_gfx.windows[i].active) {
+            free_slot_buffers(&g_gfx.windows[i]);
+            g_gfx.windows[i].active = 0;
+        }
+    }
+    g_gfx.api.Rshutdown();
+    close_lib();
+    memset(&g_gfx, 0, sizeof(g_gfx));
+}
+
+int32_t goose_raven_is_initialized(void) {
+    return g_gfx.initialized ? 1 : 0;
+}
+
+int32_t goose_raven_version(GrBytesRw dst) {
+    if (!g_gfx.initialized || !dst.data || dst.len <= 0) {
+        return 0;
+    }
+    const char *v = g_gfx.api.Rget_version();
+    if (!v) {
+        return 0;
+    }
+    size_t n = strlen(v);
+    if ((int64_t)n > dst.len) {
+        n = (size_t)dst.len;
+    }
+    memcpy(dst.data, v, n);
+    return (int32_t)n;
+}
+
+int32_t goose_raven_draw_frame(void) {
+    if (!g_gfx.initialized) {
+        return 0;
+    }
+    return g_gfx.api.Rdraw_frame() ? 1 : 0;
+}
+
+int32_t goose_raven_wait_frame(double timeout_s) {
+    if (!g_gfx.initialized) {
+        return 0;
+    }
+    return g_gfx.api.Rwait_frame(timeout_s) ? 1 : 0;
+}
+
+void goose_raven_poll_os_events(void) {
+    if (!g_gfx.initialized) {
+        return;
+    }
+    g_gfx.api.Rpoll_events();
+}
+
+void goose_raven_quit(int32_t exit_code) {
+    if (!g_gfx.initialized) {
+        return;
+    }
+    g_gfx.api.Rquit((int)exit_code);
+}
+
+// ============================================================================
+// Fonts & text metrics
+// ============================================================================
+
+uint32_t goose_raven_font_default(void) {
+    if (!g_gfx.initialized) {
+        return 0;
+    }
+    GrRid id = g_gfx.api.Rfont_get_default();
+    return (id == GR_R_INVALID_ID) ? 0u : (uint32_t)id;
+}
+
+uint32_t goose_raven_font_monospace(void) {
+    if (!g_gfx.initialized) {
+        return 0;
+    }
+    GrRid id = g_gfx.api.Rfont_get_monospace();
+    return (id == GR_R_INVALID_ID) ? 0u : (uint32_t)id;
+}
+
+uint32_t goose_raven_font_variant(uint32_t font_id, int32_t variant) {
+    if (!g_gfx.initialized || font_id == 0 || font_id == GR_R_INVALID_ID) {
+        return 0;
+    }
+    int style = GR_R_FONT_REGULAR;
+    if (variant == 1) {
+        style = GR_R_FONT_BOLD;
+    } else if (variant == 2) {
+        style = GR_R_FONT_ITALIC;
+    } else if (variant == 3) {
+        style = GR_R_FONT_BOLD_ITALIC;
+    }
+    GrRid id = g_gfx.api.Rfont_get_variant((GrRid)font_id, (RavenFontStyleArg)style);
+    return (id == GR_R_INVALID_ID) ? 0u : (uint32_t)id;
+}
+
+uint32_t goose_raven_font_load_bytes(GrBytesRo ttf) {
+    if (!g_gfx.initialized || !ttf.data || ttf.len <= 0) {
+        return 0;
+    }
+    GrRid id = g_gfx.api.Rfont_create((const char *)ttf.data, (size_t)ttf.len);
+    return (id == GR_R_INVALID_ID) ? 0u : (uint32_t)id;
+}
+
+uint32_t goose_raven_font_load_file(GrBytesRo path) {
+    if (!g_gfx.initialized) {
+        return 0;
+    }
+    char path_buf[GR_MAX_PATH_BYTES];
+    if (!copy_strict_path(path, path_buf, sizeof(path_buf))) {
+        return 0;
+    }
+    GrRid id = g_gfx.api.Rfont_create_from_file(path_buf);
+    return (id == GR_R_INVALID_ID) ? 0u : (uint32_t)id;
+}
+
+void goose_raven_font_set_fallback(uint32_t font_id, uint32_t fallback_id) {
+    if (!g_gfx.initialized || font_id == 0 || font_id == GR_R_INVALID_ID) {
+        return;
+    }
+    GrRid fb = (fallback_id == 0) ? GR_R_INVALID_ID : (GrRid)fallback_id;
+    g_gfx.api.Rfont_set_fallback((GrRid)font_id, fb);
+}
+
+void goose_raven_font_destroy(uint32_t font_id) {
+    if (!g_gfx.initialized || font_id == 0 || font_id == GR_R_INVALID_ID) {
+        return;
+    }
+    g_gfx.api.Rfont_destroy((GrRid)font_id);
+}
+
+int32_t goose_raven_measure_text(
+    uint32_t     font_id,
+    float        size_px,
+    GrBytesRo text,
+    float       *out_w,
+    float       *out_h
+) {
+    write_f32(out_w, 0.0f);
+    write_f32(out_h, 0.0f);
+    if (!g_gfx.initialized || text.len < 0 || (text.len > 0 && !text.data)) {
+        return 0;
+    }
+    char stack_buf[1024];
+    int heap_used = 0;
+    char *ctext = alloc_cstr_from_slice(text.data, text.len, stack_buf, sizeof(stack_buf), &heap_used);
+    GrRid fid = (font_id == 0) ? GR_R_INVALID_ID : (GrRid)font_id;
+    float w = 0.0f;
+    float h = 0.0f;
+    g_gfx.api.Rfont_measure_text(fid, size_px, ctext, &w, &h);
+    if (heap_used) {
+        free(ctext);
+    }
+    write_f32(out_w, w);
+    write_f32(out_h, h);
+    return 1;
+}
+
+// ============================================================================
+// Textures
+// ============================================================================
+
+#ifdef _WIN32
+typedef HRESULT (WINAPI *GrFnCoInitEx)(void *, DWORD);
+typedef HRESULT (WINAPI *GrFnCoCreateInst)(REFCLSID, LPUNKNOWN, DWORD, REFIID, LPVOID *);
+
+static GrRid decode_image_via_wic(const uint8_t *data, size_t len) {
+    if (!data || len == 0 || len > 0x7FFFFFFFu) {
+        return GR_R_INVALID_ID;
+    }
+    static const GUID kClsidWicFactory = {
+        0xcacaf262u, 0x9370u, 0x4615u, {0xa1u, 0x3bu, 0x9fu, 0x55u, 0x39u, 0xdau, 0x4cu, 0x0au}
+    };
+    static const GUID kIidWicFactory = {
+        0xec5ec8a9u, 0xc395u, 0x4314u, {0x9cu, 0x77u, 0x54u, 0xd7u, 0xa9u, 0x35u, 0xffu, 0x70u}
+    };
+    static const GUID kFmtRgba32 = {
+        0xf5c7ad2du, 0x6a8du, 0x43ddu, {0xa7u, 0xa8u, 0xa2u, 0x99u, 0x35u, 0x26u, 0x1au, 0xe9u}
+    };
+
+    static HMODULE s_ole32 = NULL;
+    static GrFnCoInitEx s_co_init = NULL;
+    static GrFnCoCreateInst s_co_create = NULL;
+    static int s_com_inited = 0;
+
+    if (!s_ole32) {
+        s_ole32 = LoadLibraryA("ole32.dll");
+        if (s_ole32) {
+            s_co_init = (GrFnCoInitEx)(void *)GetProcAddress(s_ole32, "CoInitializeEx");
+            s_co_create = (GrFnCoCreateInst)(void *)GetProcAddress(s_ole32, "CoCreateInstance");
+        }
+    }
+    if (!s_co_create) {
+        return GR_R_INVALID_ID;
+    }
+    if (!s_com_inited && s_co_init) {
+        (void)s_co_init(NULL, 0);
+        s_com_inited = 1;
+    }
+
+    IWICImagingFactory *fac = NULL;
+    IWICStream *stream = NULL;
+    IWICBitmapDecoder *dec = NULL;
+    IWICBitmapFrameDecode *frame = NULL;
+    IWICFormatConverter *conv = NULL;
+    uint8_t *rgba = NULL;
+    GrRid out_id = GR_R_INVALID_ID;
+
+    HRESULT hr = s_co_create(
+        &kClsidWicFactory,
+        NULL,
+        CLSCTX_INPROC_SERVER,
+        &kIidWicFactory,
+        (void **)&fac
+    );
+    if (FAILED(hr) || !fac) {
+        goto cleanup;
+    }
+    hr = IWICImagingFactory_CreateStream(fac, &stream);
+    if (FAILED(hr) || !stream) {
+        goto cleanup;
+    }
+    hr = IWICStream_InitializeFromMemory(stream, (BYTE *)(uintptr_t)data, (DWORD)len);
+    if (FAILED(hr)) {
+        goto cleanup;
+    }
+    hr = IWICImagingFactory_CreateDecoderFromStream(
+        fac,
+        (IStream *)stream,
+        NULL,
+        WICDecodeMetadataCacheOnLoad,
+        &dec
+    );
+    if (FAILED(hr) || !dec) {
+        goto cleanup;
+    }
+    hr = IWICBitmapDecoder_GetFrame(dec, 0, &frame);
+    if (FAILED(hr) || !frame) {
+        goto cleanup;
+    }
+
+    UINT w = 0;
+    UINT h = 0;
+    hr = IWICBitmapFrameDecode_GetSize(frame, &w, &h);
+    if (FAILED(hr) || w == 0 || h == 0 || w > 8192u || h > 8192u) {
+        goto cleanup;
+    }
+    uint64_t pixels = (uint64_t)w * (uint64_t)h;
+    if (pixels > (uint64_t)(GR_MAX_RGBA_BYTES / 4u)) {
+        goto cleanup;
+    }
+    uint64_t stride = (uint64_t)w * 4u;
+    uint64_t total = pixels * 4u;
+    if (stride > 0x7FFFFFFFu || total > 0x7FFFFFFFu) {
+        goto cleanup;
+    }
+
+    hr = IWICImagingFactory_CreateFormatConverter(fac, &conv);
+    if (FAILED(hr) || !conv) {
+        goto cleanup;
+    }
+    hr = IWICFormatConverter_Initialize(
+        conv,
+        (IWICBitmapSource *)frame,
+        &kFmtRgba32,
+        WICBitmapDitherTypeNone,
+        NULL,
+        0.0,
+        WICBitmapPaletteTypeCustom
+    );
+    if (FAILED(hr)) {
+        goto cleanup;
+    }
+
+    rgba = (uint8_t *)malloc((size_t)total);
+    if (!rgba) {
+        goto cleanup;
+    }
+    hr = IWICFormatConverter_CopyPixels(conv, NULL, (UINT)stride, (UINT)total, rgba);
+    if (SUCCEEDED(hr)) {
+        out_id = g_gfx.api.Rtexture_create_from_pixels(rgba, (int)w, (int)h);
+        if (rid_valid(out_id)) {
+            tex_src_store(out_id, rgba, (int32_t)w, (int32_t)h);
+        }
+    }
+
+cleanup:
+    if (rgba) { free(rgba); }
+    if (conv) { IWICFormatConverter_Release(conv); }
+    if (frame) { IWICBitmapFrameDecode_Release(frame); }
+    if (dec) { IWICBitmapDecoder_Release(dec); }
+    if (stream) { IWICStream_Release(stream); }
+    if (fac) { IWICImagingFactory_Release(fac); }
+    return out_id;
+}
+#endif
+
+uint32_t goose_raven_texture_create_image(GrBytesRo encoded) {
+    if (!g_gfx.initialized || !encoded.data || encoded.len <= 0) {
+        return 0;
+    }
+    GrRid id = GR_R_INVALID_ID;
+    int dec_w = 0;
+    int dec_h = 0;
+    uint8_t *px = g_gfx.api.Rimage_decode(encoded.data, (size_t)encoded.len, &dec_w, &dec_h);
+    if (px) {
+        if (dec_w > 0 && dec_h > 0) {
+            id = g_gfx.api.Rtexture_create_from_pixels(px, dec_w, dec_h);
+            if (rid_valid(id)) {
+                tex_src_store(id, px, (int32_t)dec_w, (int32_t)dec_h);
+            }
+        }
+        g_gfx.api.Rpixels_free(px);
+    }
+    if (!rid_valid(id)) {
+        id = g_gfx.api.Rtexture_create((const char *)encoded.data, (size_t)encoded.len);
+    }
+#ifdef _WIN32
+    if (!rid_valid(id)) {
+        id = decode_image_via_wic(encoded.data, (size_t)encoded.len);
+    }
+#endif
+    return rid_valid(id) ? (uint32_t)id : 0u;
+}
+
+uint32_t goose_raven_texture_create_svg(GrBytesRo svg, float scale) {
+    if (!g_gfx.initialized || !svg.data || svg.len <= 0) {
+        return 0;
+    }
+    GrRid id = g_gfx.api.Rtexture_create_from_svg((const char *)svg.data, (size_t)svg.len, scale);
+    return (id == GR_R_INVALID_ID) ? 0u : (uint32_t)id;
+}
+
+static int validate_rgba_dims(GrBytesRo rgba, int32_t w, int32_t h) {
+    if (!rgba.data || rgba.len <= 0 || w <= 0 || h <= 0) {
+        return 0;
+    }
+    uint64_t pixels = (uint64_t)(uint32_t)w * (uint64_t)(uint32_t)h;
+    if (pixels > (uint64_t)(GR_MAX_RGBA_BYTES / 4u)) {
+        return 0;
+    }
+    uint64_t needed = pixels * 4u;
+    if ((uint64_t)rgba.len < needed) {
+        return 0;
+    }
+    return 1;
+}
+
+uint32_t goose_raven_texture_create_rgba(GrBytesRo rgba, int32_t w, int32_t h) {
+    if (!g_gfx.initialized || !validate_rgba_dims(rgba, w, h)) {
+        return 0;
+    }
+    GrRid id = g_gfx.api.Rtexture_create_from_pixels(rgba.data, (int)w, (int)h);
+    if (rid_valid(id)) {
+        tex_src_store(id, rgba.data, w, h);
+    }
+    return rid_valid(id) ? (uint32_t)id : 0u;
+}
+
+int32_t goose_raven_texture_update_rgba(uint32_t tex_id, GrBytesRo rgba, int32_t w, int32_t h) {
+    if (!g_gfx.initialized || tex_id == 0 || tex_id == GR_R_INVALID_ID) {
+        return 0;
+    }
+    if (!validate_rgba_dims(rgba, w, h)) {
+        return 0;
+    }
+    g_gfx.api.Rtexture_update((GrRid)tex_id, rgba.data, (int)w, (int)h);
+    tex_src_store((GrRid)tex_id, rgba.data, w, h);
+    return 1;
+}
+
+int32_t goose_raven_texture_size(uint32_t tex_id, int32_t *out_w, int32_t *out_h) {
+    write_i32(out_w, 0);
+    write_i32(out_h, 0);
+    if (!g_gfx.initialized || tex_id == 0 || tex_id == GR_R_INVALID_ID) {
+        return 0;
+    }
+    int w = 0;
+    int h = 0;
+    g_gfx.api.Rtexture_get_size((GrRid)tex_id, &w, &h);
+    write_i32(out_w, (int32_t)w);
+    write_i32(out_h, (int32_t)h);
+    return (w > 0 && h > 0) ? 1 : 0;
+}
+
+void goose_raven_texture_destroy(uint32_t tex_id) {
+    if (!g_gfx.initialized || tex_id == 0 || tex_id == GR_R_INVALID_ID) {
+        return;
+    }
+    tex_src_remove((GrRid)tex_id);
+    g_gfx.api.Rtexture_destroy((GrRid)tex_id);
+}
+
+// ============================================================================
+// Windows, Chrome, DisplayList submit, Capture, Events, Injection
+// ============================================================================
+
+static GrRuint map_window_flags(uint32_t raven_flags) {
+    GrRuint out = GR_R_WINDOW_DEFAULT;
+    if ((raven_flags & 1u) != 0u) {
+        out |= (GrRuint)GR_R_WINDOW_CUSTOM_HEADER;
+    }
+    if ((raven_flags & 2u) != 0u) {
+        out |= (GrRuint)GR_R_WINDOW_HIDDEN;
+    }
+    return out;
+}
+
+static int32_t create_window_common(
+    GrBytesRo title,
+    int32_t      width,
+    int32_t      height,
+    int          with_chrome,
+    uint32_t     win_flags,
+    GrBytesRo initial_url,
+    uint32_t    *out_handle
+) {
+    write_u32(out_handle, GR_HANDLE_NONE);
+    if (!g_gfx.initialized) {
+        return GR_GFX_ERR_NOT_INIT;
+    }
+    if (width <= 0 || height <= 0 || !out_handle) {
+        return GR_GFX_ERR_INVALID_ARG;
+    }
+    uint32_t handle = GR_HANDLE_NONE;
+    GrWindowSlot *slot = alloc_slot(&handle);
+    if (!slot) {
+        return GR_GFX_ERR_LIMIT_EXCEEDED;
+    }
+
+    char title_stack[1024];
+    int title_heap = 0;
+    char *ctitle = alloc_cstr_from_slice(
+        title.data,
+        title.len,
+        title_stack,
+        sizeof(title_stack),
+        &title_heap
+    );
+    GrRid win = g_gfx.api.Rwindow_create(
+        ctitle,
+        (int)width,
+        (int)height,
+        map_window_flags(win_flags)
+    );
+    if (title_heap) {
+        free(ctitle);
+    }
+    if (!rid_valid(win)) {
+        reset_slot(slot);
+        return GR_GFX_ERR_WINDOW_FAILED;
+    }
+
+    GrRid canvas = g_gfx.api.Rwidget_create((RavenWidgetTypeArg)GR_R_WIDGET_CUSTOM);
+    if (!rid_valid(canvas)) {
+        g_gfx.api.Rwindow_destroy(win);
+        reset_slot(slot);
+        return GR_GFX_ERR_WINDOW_FAILED;
+    }
+
+    GrRid root_vbox = GR_R_INVALID_ID;
+    GrRid top_hbox = GR_R_INVALID_ID;
+    GrRid b_back = GR_R_INVALID_ID;
+    GrRid b_fwd = GR_R_INVALID_ID;
+    GrRid b_rel = GR_R_INVALID_ID;
+    GrRid url_in = GR_R_INVALID_ID;
+    if (with_chrome) {
+        root_vbox = g_gfx.api.Rwidget_create((RavenWidgetTypeArg)GR_R_WIDGET_VBOX);
+        top_hbox = g_gfx.api.Rwidget_create((RavenWidgetTypeArg)GR_R_WIDGET_HBOX);
+        b_back = g_gfx.api.Rbutton_create("<");
+        b_fwd = g_gfx.api.Rbutton_create(">");
+        b_rel = g_gfx.api.Rbutton_create("Reload");
+        url_in = g_gfx.api.Rwidget_create((RavenWidgetTypeArg)GR_R_WIDGET_TEXT_INPUT);
+        if (!rid_valid(root_vbox) || !rid_valid(top_hbox)
+            || !rid_valid(b_back) || !rid_valid(b_fwd)
+            || !rid_valid(b_rel) || !rid_valid(url_in))
+        {
+            if (rid_valid(url_in))    { g_gfx.api.Rwidget_destroy(url_in); }
+            if (rid_valid(b_rel))     { g_gfx.api.Rwidget_destroy(b_rel); }
+            if (rid_valid(b_fwd))     { g_gfx.api.Rwidget_destroy(b_fwd); }
+            if (rid_valid(b_back))    { g_gfx.api.Rwidget_destroy(b_back); }
+            if (rid_valid(top_hbox))  { g_gfx.api.Rwidget_destroy(top_hbox); }
+            if (rid_valid(root_vbox)) { g_gfx.api.Rwidget_destroy(root_vbox); }
+            g_gfx.api.Rwidget_destroy(canvas);
+            g_gfx.api.Rwindow_destroy(win);
+            reset_slot(slot);
+            return GR_GFX_ERR_WINDOW_FAILED;
+        }
+    }
+
+    slot->window_id = win;
+    slot->canvas_id = canvas;
+    slot->has_chrome = with_chrome;
+    if (with_chrome) {
+        slot->url_input_id = url_in;
+        slot->btn_back_id = b_back;
+        slot->btn_forward_id = b_fwd;
+        slot->btn_reload_id = b_rel;
+    }
+
+    g_gfx.api.Rcustom_set_paint_callback(canvas, on_canvas_paint, slot);
+    g_gfx.api.Rcustom_set_measure_callback(canvas, on_canvas_measure, slot);
+    g_gfx.api.Rwidget_set_focusable(canvas, GR_R_TRUE);
+    g_gfx.api.Rwidget_set_event_callback(canvas, on_canvas_event, slot);
+    g_gfx.api.Rwidget_set_destroy_callback(canvas, on_canvas_destroy, slot);
+
+    if (with_chrome) {
+        g_gfx.api.Rpanel_set_spacing(root_vbox, 0.0f);
+        g_gfx.api.Rpanel_set_spacing(top_hbox, 6.0f);
+
+        g_gfx.api.Rwidget_add_child(top_hbox, b_back);
+        g_gfx.api.Rwidget_add_child(top_hbox, b_fwd);
+        g_gfx.api.Rwidget_add_child(top_hbox, b_rel);
+        g_gfx.api.Rwidget_add_child(top_hbox, url_in);
+        g_gfx.api.Rslot_set_auto(b_back);
+        g_gfx.api.Rslot_set_auto(b_fwd);
+        g_gfx.api.Rslot_set_auto(b_rel);
+        g_gfx.api.Rslot_set_fill(url_in, 1.0f);
+
+        g_gfx.api.Rtext_input_set_placeholder(url_in, "https://...");
+        if (initial_url.data && initial_url.len > 0) {
+            char url_stack[1024];
+            int url_heap = 0;
+            char *curl = alloc_cstr_from_slice(
+                initial_url.data,
+                initial_url.len,
+                url_stack,
+                sizeof(url_stack),
+                &url_heap
+            );
+            g_gfx.api.Rtext_input_set_text(url_in, curl);
+            if (url_heap) {
+                free(curl);
+            }
+        }
+
+        g_gfx.api.Rbutton_set_clicked_callback(b_back, on_btn_back, slot);
+        g_gfx.api.Rbutton_set_clicked_callback(b_fwd, on_btn_forward, slot);
+        g_gfx.api.Rbutton_set_clicked_callback(b_rel, on_btn_reload, slot);
+        g_gfx.api.Rtext_input_set_committed_callback(url_in, on_url_committed, slot);
+
+        g_gfx.api.Rwidget_add_child(root_vbox, top_hbox);
+        g_gfx.api.Rslot_set_auto(top_hbox);
+        g_gfx.api.Rslot_set_padding(top_hbox, 6.0f, 6.0f, 6.0f, 6.0f);
+        g_gfx.api.Rwidget_add_child(root_vbox, canvas);
+        g_gfx.api.Rslot_set_fill(canvas, 1.0f);
+
+        g_gfx.api.Rwindow_set_content(win, root_vbox);
+    } else {
+        g_gfx.api.Rwindow_set_content(win, canvas);
+    }
+
+    g_gfx.api.Rwindow_set_close_callback(win, on_window_close, slot);
+    g_gfx.api.Rwindow_set_resize_callback(win, on_window_resize, slot);
+    g_gfx.api.Rwidget_focus(canvas);
+
+    write_u32(out_handle, handle);
+    return GR_GFX_OK;
+}
+
+int32_t goose_raven_create_canvas_window(
+    GrBytesRo title,
+    int32_t      width,
+    int32_t      height,
+    uint32_t    *out_handle
+) {
+    GrBytesRo empty = { NULL, 0 };
+    return create_window_common(title, width, height, 0, 0u, empty, out_handle);
+}
+
+int32_t goose_raven_create_canvas_window_ex(
+    GrBytesRo title,
+    int32_t      width,
+    int32_t      height,
+    uint32_t     win_flags,
+    uint32_t    *out_handle
+) {
+    GrBytesRo empty = { NULL, 0 };
+    return create_window_common(title, width, height, 0, win_flags, empty, out_handle);
+}
+
+int32_t goose_raven_create_browser_window(
+    GrBytesRo title,
+    int32_t      width,
+    int32_t      height,
+    GrBytesRo initial_url,
+    uint32_t    *out_handle
+) {
+    return create_window_common(title, width, height, 1, 0u, initial_url, out_handle);
+}
+
+void goose_raven_window_minimize(uint32_t handle) {
+    if (!g_gfx.initialized) { return; }
+    GrWindowSlot *slot = get_slot(handle);
+    if (!slot) { return; }
+    g_gfx.api.Rwindow_minimize(slot->window_id);
+}
+
+void goose_raven_window_maximize(uint32_t handle) {
+    if (!g_gfx.initialized) { return; }
+    GrWindowSlot *slot = get_slot(handle);
+    if (!slot) { return; }
+    g_gfx.api.Rwindow_maximize(slot->window_id);
+}
+
+void goose_raven_window_restore(uint32_t handle) {
+    if (!g_gfx.initialized) { return; }
+    GrWindowSlot *slot = get_slot(handle);
+    if (!slot) { return; }
+    g_gfx.api.Rwindow_restore(slot->window_id);
+}
+
+int32_t goose_raven_window_is_maximized(uint32_t handle) {
+    if (!g_gfx.initialized) { return 0; }
+    GrWindowSlot *slot = get_slot(handle);
+    if (!slot) { return 0; }
+    return g_gfx.api.Rwindow_is_maximized(slot->window_id) ? 1 : 0;
+}
+
+#ifdef _WIN32
+typedef HWND  (WINAPI *GrSetCaptureFn)(HWND);
+typedef HWND  (WINAPI *GrGetCaptureFn)(void);
+typedef BOOL  (WINAPI *GrReleaseCaptureFn)(void);
+typedef BOOL  (WINAPI *GrGetCursorPosFn)(LPPOINT);
+typedef BOOL  (WINAPI *GrScreenToClientFn)(HWND, LPPOINT);
+typedef SHORT (WINAPI *GrGetAsyncKeyStateFn)(int);
+typedef int   (WINAPI *GrGetSystemMetricsFn)(int);
+
+static struct {
+    int                     resolved;
+    GrSetCaptureFn       set_capture;
+    GrGetCaptureFn       get_capture;
+    GrReleaseCaptureFn   release_capture;
+    GrGetCursorPosFn     get_cursor_pos;
+    GrScreenToClientFn   screen_to_client;
+    GrGetAsyncKeyStateFn get_async_key_state;
+    GrGetSystemMetricsFn get_system_metrics;
+} g_win32_user = {0};
+
+static int load_u32_sym(HMODULE mod, void *out_fn, const char *name) {
+    FARPROC p = GetProcAddress(mod, name);
+    if (!p) { return 0; }
+    memcpy(out_fn, &p, sizeof(p));
+    return 1;
+}
+
+static void ensure_win32_user(void) {
+    if (g_win32_user.resolved) { return; }
+    g_win32_user.resolved = 1;
+    HMODULE u32 = GetModuleHandleA("user32.dll");
+    if (!u32) { u32 = LoadLibraryA("user32.dll"); }
+    if (!u32) { return; }
+    (void)load_u32_sym(u32, &g_win32_user.set_capture, "SetCapture");
+    (void)load_u32_sym(u32, &g_win32_user.get_capture, "GetCapture");
+    (void)load_u32_sym(u32, &g_win32_user.release_capture, "ReleaseCapture");
+    (void)load_u32_sym(u32, &g_win32_user.get_cursor_pos, "GetCursorPos");
+    (void)load_u32_sym(u32, &g_win32_user.screen_to_client, "ScreenToClient");
+    (void)load_u32_sym(u32, &g_win32_user.get_async_key_state, "GetAsyncKeyState");
+    (void)load_u32_sym(u32, &g_win32_user.get_system_metrics, "GetSystemMetrics");
+}
+
+static HWND get_slot_hwnd(GrWindowSlot *slot) {
+    if (!slot || !g_gfx.api.Rwindow_get_native_handle) { return NULL; }
+    RavenNativeWindowArg nw;
+    memset(&nw, 0, sizeof(nw));
+    if (!g_gfx.api.Rwindow_get_native_handle(slot->window_id, &nw)) { return NULL; }
+    if ((int)nw.system != GR_R_WINDOW_SYSTEM_WIN32 || nw.window == 0) { return NULL; }
+    return (HWND)nw.window;
+}
+
+static void release_slot_capture(GrWindowSlot *slot) {
+    ensure_win32_user();
+    if (!g_win32_user.get_capture || !g_win32_user.release_capture) { return; }
+    HWND hwnd = get_slot_hwnd(slot);
+    if (hwnd && g_win32_user.get_capture() == hwnd) {
+        (void)g_win32_user.release_capture();
+    }
+}
+#endif
+
+void goose_raven_window_begin_move(uint32_t handle) {
+    if (!g_gfx.initialized) { return; }
+    GrWindowSlot *slot = get_slot(handle);
+    if (!slot) { return; }
+#ifdef _WIN32
+    release_slot_capture(slot);
+#endif
+    g_gfx.api.Rwindow_begin_move(slot->window_id);
+}
+
+void goose_raven_window_set_capture(uint32_t handle, int32_t capture) {
+    if (!g_gfx.initialized) { return; }
+    GrWindowSlot *slot = get_slot(handle);
+    if (!slot) { return; }
+#ifdef _WIN32
+    ensure_win32_user();
+    if (capture) {
+        HWND hwnd = get_slot_hwnd(slot);
+        if (hwnd && g_win32_user.set_capture) {
+            (void)g_win32_user.set_capture(hwnd);
+        }
+    } else {
+        release_slot_capture(slot);
+    }
+#else
+    (void)capture;
+#endif
+}
+
+int32_t goose_raven_window_get_pointer(
+    uint32_t handle,
+    float   *out_x,
+    float   *out_y,
+    int32_t *out_lmb
+) {
+    if (out_x) { *out_x = 0.0f; }
+    if (out_y) { *out_y = 0.0f; }
+    if (out_lmb) { *out_lmb = 0; }
+    if (!g_gfx.initialized) { return 0; }
+    GrWindowSlot *slot = get_slot(handle);
+    if (!slot) { return 0; }
+#ifdef _WIN32
+    ensure_win32_user();
+    if (!g_win32_user.get_cursor_pos || !g_win32_user.screen_to_client
+        || !g_win32_user.get_async_key_state)
+    {
+        return 0;
+    }
+    HWND hwnd = get_slot_hwnd(slot);
+    if (!hwnd) { return 0; }
+    POINT pt;
+    if (!g_win32_user.get_cursor_pos(&pt) || !g_win32_user.screen_to_client(hwnd, &pt)) {
+        return 0;
+    }
+    float scale = g_gfx.api.Rwindow_get_scale(slot->window_id);
+    if (scale <= 0.0f) { scale = 1.0f; }
+    if (out_x) { *out_x = (float)pt.x / scale; }
+    if (out_y) { *out_y = (float)pt.y / scale; }
+    int primary_vk = VK_LBUTTON;
+    if (g_win32_user.get_system_metrics && g_win32_user.get_system_metrics(SM_SWAPBUTTON) != 0) {
+        primary_vk = VK_RBUTTON;
+    }
+    if (out_lmb) {
+        *out_lmb = (g_win32_user.get_async_key_state(primary_vk) & 0x8000) ? 1 : 0;
+    }
+    return 1;
+#else
+    return 0;
+#endif
+}
+
+void goose_raven_window_set_min_size(uint32_t handle, int32_t width, int32_t height) {
+    if (!g_gfx.initialized || width <= 0 || height <= 0) { return; }
+    GrWindowSlot *slot = get_slot(handle);
+    if (!slot) { return; }
+    g_gfx.api.Rwindow_set_min_size(slot->window_id, (int)width, (int)height);
+}
+
+void goose_raven_window_set_tab_navigation(uint32_t handle, int32_t enabled) {
+    if (!g_gfx.initialized) { return; }
+    GrWindowSlot *slot = get_slot(handle);
+    if (!slot) { return; }
+    g_gfx.api.Rwindow_set_tab_navigation(slot->window_id, enabled ? GR_R_TRUE : GR_R_FALSE);
+}
+
+void goose_raven_set_cursor(uint32_t handle, int32_t cursor_kind) {
+    if (!g_gfx.initialized) { return; }
+    GrWindowSlot *slot = get_slot(handle);
+    if (!slot) { return; }
+    int rc = GR_R_CURSOR_ARROW;
+    if (cursor_kind == 1) {
+        rc = GR_R_CURSOR_IBEAM;
+    } else if (cursor_kind == 2) {
+        rc = GR_R_CURSOR_HAND;
+    } else if (cursor_kind == 3) {
+        rc = GR_R_CURSOR_RESIZE_H;
+    } else if (cursor_kind == 4) {
+        rc = GR_R_CURSOR_RESIZE_V;
+    }
+    g_gfx.api.Rwidget_set_cursor(slot->canvas_id, (RavenCursorArg)rc);
+}
+
+void goose_raven_clipboard_set(GrBytesRo text) {
+    if (!g_gfx.initialized) { return; }
+    if (text.len < 0 || (text.len > 0 && !text.data)) { return; }
+    char stack_buf[1024];
+    int heap_used = 0;
+    char *ctext = alloc_cstr_from_slice(text.data, text.len, stack_buf, sizeof(stack_buf), &heap_used);
+    g_gfx.api.Rclipboard_set_text(ctext);
+    if (heap_used) {
+        free(ctext);
+    }
+}
+
+int32_t goose_raven_clipboard_get(GrBytesRw dst) {
+    if (!g_gfx.initialized || !dst.data || dst.len <= 0) {
+        return 0;
+    }
+    const char *s = g_gfx.api.Rclipboard_get_text();
+    if (!s) {
+        return 0;
+    }
+    size_t max_out = (dst.len > (int64_t)INT32_MAX) ? (size_t)INT32_MAX : (size_t)dst.len;
+    size_t full_len = strlen(s);
+    size_t n = full_len;
+    if (n > max_out) {
+        n = max_out;
+        while (n > 0 && (((uint8_t)s[n]) & 0xC0u) == 0x80u) {
+            n--;
+        }
+    }
+    if (n > 0) {
+        memcpy(dst.data, s, n);
+    }
+    return (int32_t)n;
+}
+
+void goose_raven_destroy_window(uint32_t handle) {
+    if (!g_gfx.initialized) {
+        return;
+    }
+    GrWindowSlot *slot = get_slot(handle);
+    if (!slot) {
+        return;
+    }
+#ifdef _WIN32
+    release_slot_capture(slot);
+#endif
+    GrRid win = slot->window_id;
+    reset_slot(slot);
+    if (win != GR_R_INVALID_ID && win != 0) {
+        g_gfx.api.Rwindow_destroy(win);
+    }
+}
+
+void goose_raven_set_window_title(uint32_t handle, GrBytesRo title) {
+    if (!g_gfx.initialized) {
+        return;
+    }
+    GrWindowSlot *slot = get_slot(handle);
+    if (!slot) {
+        return;
+    }
+    char stack_buf[1024];
+    int heap_used = 0;
+    char *ctitle = alloc_cstr_from_slice(title.data, title.len, stack_buf, sizeof(stack_buf), &heap_used);
+    g_gfx.api.Rwindow_set_title(slot->window_id, ctitle);
+    if (heap_used) {
+        free(ctitle);
+    }
+}
+
+void goose_raven_set_window_clear_color(uint32_t handle, uint32_t rgba) {
+    if (!g_gfx.initialized) {
+        return;
+    }
+    GrWindowSlot *slot = get_slot(handle);
+    if (!slot) {
+        return;
+    }
+    float r, g, b, a;
+    unpack_rgba(rgba, &r, &g, &b, &a);
+    g_gfx.api.Rwindow_set_clear_color(slot->window_id, r, g, b, a);
+}
+
+void goose_raven_set_url_bar_text(uint32_t handle, GrBytesRo url) {
+    if (!g_gfx.initialized) {
+        return;
+    }
+    GrWindowSlot *slot = get_slot(handle);
+    if (!slot || !slot->has_chrome || slot->url_input_id == GR_R_INVALID_ID) {
+        return;
+    }
+    char stack_buf[1024];
+    int heap_used = 0;
+    char *curl = alloc_cstr_from_slice(url.data, url.len, stack_buf, sizeof(stack_buf), &heap_used);
+    g_gfx.api.Rtext_input_set_text(slot->url_input_id, curl);
+    if (heap_used) {
+        free(curl);
+    }
+}
+
+int32_t goose_raven_window_size(uint32_t handle, int32_t *out_w, int32_t *out_h) {
+    write_i32(out_w, 0);
+    write_i32(out_h, 0);
+    if (!g_gfx.initialized) {
+        return 0;
+    }
+    GrWindowSlot *slot = get_slot(handle);
+    if (!slot) {
+        return 0;
+    }
+    int w = 0;
+    int h = 0;
+    g_gfx.api.Rwindow_get_size(slot->window_id, &w, &h);
+    write_i32(out_w, (int32_t)w);
+    write_i32(out_h, (int32_t)h);
+    return 1;
+}
+
+int32_t goose_raven_canvas_rect(
+    uint32_t handle,
+    float   *out_x,
+    float   *out_y,
+    float   *out_w,
+    float   *out_h
+) {
+    write_f32(out_x, 0.0f);
+    write_f32(out_y, 0.0f);
+    write_f32(out_w, 0.0f);
+    write_f32(out_h, 0.0f);
+    if (!g_gfx.initialized) {
+        return 0;
+    }
+    GrWindowSlot *slot = get_slot(handle);
+    if (!slot) {
+        return 0;
+    }
+    float x = 0.0f, y = 0.0f, w = 0.0f, h = 0.0f;
+    g_gfx.api.Rwidget_get_rect(slot->canvas_id, &x, &y, &w, &h);
+    write_f32(out_x, x);
+    write_f32(out_y, y);
+    write_f32(out_w, w);
+    write_f32(out_h, h);
+    return 1;
+}
+
+int32_t goose_raven_submit_display_list(
+    uint32_t     handle,
+    GrCmdsRo  cmds,
+    GrBytesRo text_buf,
+    uint32_t     max_cmds,
+    uint32_t     max_text_bytes
+) {
+    if (!g_gfx.initialized) {
+        return GR_GFX_ERR_NOT_INIT;
+    }
+    GrWindowSlot *slot = get_slot(handle);
+    if (!slot) {
+        return GR_GFX_ERR_INVALID_ARG;
+    }
+    if (cmds.len < 0 || text_buf.len < 0) {
+        return GR_GFX_ERR_INVALID_ARG;
+    }
+    if ((uint64_t)cmds.len > (uint64_t)max_cmds || (uint64_t)text_buf.len > (uint64_t)max_text_bytes) {
+        return GR_GFX_ERR_LIMIT_EXCEEDED;
+    }
+    if (cmds.len > 0 && !cmds.data) {
+        return GR_GFX_ERR_INVALID_ARG;
+    }
+    if (text_buf.len > 0 && !text_buf.data) {
+        return GR_GFX_ERR_INVALID_ARG;
+    }
+
+    // Grow both buffers before mutating frame counts or copying payloads so
+    // an allocation failure leaves the previously committed frame intact.
+    size_t n_cmds = (size_t)cmds.len;
+    size_t n_text = (size_t)text_buf.len;
+    if (n_cmds > slot->cmd_cap) {
+        if (n_cmds > (SIZE_MAX / sizeof(GrDisplayCmd))) {
+            return GR_GFX_ERR_LIMIT_EXCEEDED;
+        }
+        GrDisplayCmd *grown = (GrDisplayCmd *)realloc(slot->cmds, n_cmds * sizeof(GrDisplayCmd));
+        if (!grown) {
+            return GR_GFX_ERR_LIMIT_EXCEEDED;
+        }
+        slot->cmds = grown;
+        slot->cmd_cap = n_cmds;
+    }
+    if (n_text > slot->text_cap) {
+        uint8_t *grown = (uint8_t *)realloc(slot->text_buf, n_text);
+        if (!grown) {
+            return GR_GFX_ERR_LIMIT_EXCEEDED;
+        }
+        slot->text_buf = grown;
+        slot->text_cap = n_text;
+    }
+    if (n_cmds > 0) {
+        memcpy(slot->cmds, cmds.data, n_cmds * sizeof(GrDisplayCmd));
+    }
+    if (n_text > 0) {
+        memcpy(slot->text_buf, text_buf.data, n_text);
+    }
+    slot->cmd_count = n_cmds;
+    slot->text_len = n_text;
+
+    g_gfx.api.Rwidget_invalidate(slot->canvas_id);
+    g_gfx.api.Rwindow_request_redraw(slot->window_id);
+    return GR_GFX_OK;
+}
+
+int32_t goose_raven_capture_begin(uint32_t handle, int32_t *out_w, int32_t *out_h) {
+    write_i32(out_w, 0);
+    write_i32(out_h, 0);
+    if (!g_gfx.initialized) {
+        return GR_GFX_ERR_NOT_INIT;
+    }
+    GrWindowSlot *slot = get_slot(handle);
+    if (!slot) {
+        return GR_GFX_ERR_INVALID_ARG;
+    }
+    goose_raven_capture_discard();
+
+    int w = 0;
+    int h = 0;
+    uint8_t *px = g_gfx.api.Rwindow_capture(slot->window_id, &w, &h);
+    if (!px || w <= 0 || h <= 0) {
+        if (px) {
+            g_gfx.api.Rpixels_free(px);
+        }
+        return GR_GFX_ERR_CAPTURE_FAILED;
+    }
+    uint64_t pixels = (uint64_t)(uint32_t)w * (uint64_t)(uint32_t)h;
+    if (pixels > (uint64_t)(GR_MAX_RGBA_BYTES / 4u)) {
+        g_gfx.api.Rpixels_free(px);
+        return GR_GFX_ERR_LIMIT_EXCEEDED;
+    }
+    g_gfx.pending_capture = px;
+    g_gfx.pending_capture_bytes = (size_t)(pixels * 4u);
+    write_i32(out_w, (int32_t)w);
+    write_i32(out_h, (int32_t)h);
+    return GR_GFX_OK;
+}
+
+int32_t goose_raven_capture_finish(GrBytesRw dst) {
+    if (!g_gfx.initialized || !g_gfx.pending_capture) {
+        return GR_GFX_ERR_CAPTURE_FAILED;
+    }
+    int32_t status = GR_GFX_OK;
+    if (!dst.data || dst.len < (int64_t)g_gfx.pending_capture_bytes) {
+        status = GR_GFX_ERR_INVALID_ARG;
+    } else {
+        memcpy(dst.data, g_gfx.pending_capture, g_gfx.pending_capture_bytes);
+    }
+    goose_raven_capture_discard();
+    return status;
+}
+
+int32_t goose_raven_poll_event(
+    GrGfxEvent *ev_out,
+    GrBytesRw   url_dst,
+    int32_t       *url_len_out
+) {
+    write_i32(url_len_out, 0);
+    if (!g_gfx.initialized || !ev_out || g_gfx.ev_count == 0) {
+        return 0;
+    }
+    GrGfxEvent ev = g_gfx.ev_ring[g_gfx.ev_head];
+    g_gfx.ev_head = (g_gfx.ev_head + 1u) % GR_EVENT_RING_CAP;
+    g_gfx.ev_count--;
+
+    if (ev.kind == GR_EV_NAV_URL) {
+        uint32_t seq = (uint32_t)ev.clicks_or_flags;
+        uint32_t url_slot = seq % GR_NAV_URL_SLOTS;
+        if (seq > 0u && g_gfx.nav_url_seq[url_slot] == seq && url_dst.data && url_dst.len > 0) {
+            uint32_t n = g_gfx.nav_url_lens[url_slot];
+            if ((int64_t)n > url_dst.len) {
+                n = (uint32_t)url_dst.len;
+            }
+            if (n > 0) {
+                memcpy(url_dst.data, g_gfx.nav_urls[url_slot], n);
+            }
+            write_i32(url_len_out, (int32_t)n);
+        }
+        ev.clicks_or_flags = 0;
+    }
+
+    memcpy(ev_out, &ev, sizeof(ev));
+    return 1;
+}
+
+void goose_raven_inject_mouse_move(uint32_t handle, float x, float y) {
+    if (!g_gfx.initialized) { return; }
+    GrWindowSlot *slot = get_slot(handle);
+    if (!slot) { return; }
+    g_gfx.api.Rwindow_inject_mouse_move(slot->window_id, x, y);
+}
+
+void goose_raven_inject_mouse_button(uint32_t handle, int32_t button, int32_t pressed) {
+    if (!g_gfx.initialized) { return; }
+    GrWindowSlot *slot = get_slot(handle);
+    if (!slot) { return; }
+    g_gfx.api.Rwindow_inject_mouse_button(
+        slot->window_id,
+        (RavenMouseBtnArg)button,
+        pressed ? GR_R_TRUE : GR_R_FALSE
+    );
+}
+
+void goose_raven_inject_mouse_wheel(uint32_t handle, float wx, float wy) {
+    if (!g_gfx.initialized) { return; }
+    GrWindowSlot *slot = get_slot(handle);
+    if (!slot) { return; }
+    g_gfx.api.Rwindow_inject_mouse_wheel(slot->window_id, wx, wy);
+}
+
+void goose_raven_inject_key(uint32_t handle, int32_t key, int32_t pressed, uint32_t modifiers) {
+    if (!g_gfx.initialized) { return; }
+    GrWindowSlot *slot = get_slot(handle);
+    if (!slot) { return; }
+    g_gfx.api.Rwindow_inject_key(
+        slot->window_id,
+        (RavenKeyArg)key,
+        pressed ? GR_R_TRUE : GR_R_FALSE,
+        (GrRuint)modifiers
+    );
+}
+
+void goose_raven_inject_text(uint32_t handle, GrBytesRo text) {
+    if (!g_gfx.initialized || !text.data || text.len <= 0) { return; }
+    GrWindowSlot *slot = get_slot(handle);
+    if (!slot) { return; }
+    char stack_buf[1024];
+    int heap_used = 0;
+    char *ctext = alloc_cstr_from_slice(text.data, text.len, stack_buf, sizeof(stack_buf), &heap_used);
+    g_gfx.api.Rwindow_inject_text(slot->window_id, ctext);
+    if (heap_used) {
+        free(ctext);
+    }
+}

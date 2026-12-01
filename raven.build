@@ -1,0 +1,13 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Lemon4ksan
+
+// goose-raven package build sidecar: compiles only the thin C11 dynamic Raven
+// bridge shim; Raven shared library (`raven.dll`/`libraven.so`/`libraven.dylib`)
+// is discovered and loaded at runtime without link-time SDK dependencies.
+c_sources_windows = ["shim/raven_bridge.c"];
+c_sources_linux = ["shim/raven_bridge.c"];
+c_sources_macos = ["shim/raven_bridge.c"];
+c_libs_linux = ["dl"];
+c_flags_cc = ["-mstackrealign"];
+c_flags_msvc = ["/std:c11"];
+exclude = ["vendor", "tools", "tests", "scratch"];
