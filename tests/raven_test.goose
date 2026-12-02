@@ -303,12 +303,16 @@ fn test_headless_null_backend_batch_and_events(t: lit::T&) {
     );
     t.assert_false(raven::texture_update_rgba(tex, rgba_2x2[0..4], 2, 2), "update short buffer rejected");
 
-    var win, werr = raven::create_browser_window("goose-raven test", 800, 600, "https://example.com");
-    t.assert_true(werr == raven::GfxError.Ok && win.has_chrome, "headless browser window created");
+    var win, werr = raven::create_canvas_window("goose-raven test", 800, 600);
+    t.assert_true(werr == raven::GfxError.Ok, "headless canvas window created");
+    t.assert_true(
+        raven::window_raw_id(win) != raven::R_INVALID_ID
+            && raven::canvas_raw_id(win) != raven::R_INVALID_ID,
+        "raw window and canvas Rid accessible",
+    );
 
     raven::set_window_title(win, "goose-raven updated");
     raven::set_window_clear_color(win, 0x181825FF);
-    raven::set_url_bar_text(win, "https://example.com/ok");
     let ww, wh, wok = raven::window_size(win);
     t.assert_true(wok && ww == 800 && wh == 600, "window_size 800x600");
 
@@ -364,8 +368,7 @@ fn test_headless_null_backend_batch_and_events(t: lit::T&) {
     let cx, cy, cw, ch, cok = raven::canvas_rect(win);
     t.assert_true(cok && cw > 0.0 && ch > 0.0, "canvas_rect non-empty after draw_frame");
     var ev = raven::GfxEvent { .. };
-    var url_buf: u8[>..] = [];
-    while raven::poll_event(ev, url_buf) {}
+    while raven::poll_event(ev) {}
 
     raven::inject_mouse_move(win, cx + 20.0, cy + 25.0);
     raven::inject_mouse_button(win, 0, true);
@@ -379,7 +382,7 @@ fn test_headless_null_backend_batch_and_events(t: lit::T&) {
     var saw_down = false;
     var saw_key = false;
     var saw_text = false;
-    while raven::poll_event(ev, url_buf) {
+    while raven::poll_event(ev) {
         if ev.kind == raven::GfxEventKind.MouseMove && ev.window_handle == win.handle {
             saw_move = true;
         } else if ev.kind == raven::GfxEventKind.MouseDown {

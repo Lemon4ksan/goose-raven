@@ -1,0 +1,11 @@
+name: Feature request
+description: Propose a new binding capability or helper for goose-raven
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposal
+      description: Describe the requested API, Raven C header symbols, or bindgen enhancement.
+    validations:
+      required: true

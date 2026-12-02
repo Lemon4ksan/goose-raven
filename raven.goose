@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Lemon4ksan
 
-// Standalone Goose graphics, typography measurement, texture, windowing, and
-// Sans-IO event package dynamically backed by Raven v0.3.0.
+// Standalone Goose bindings for Raven v0.3.0: auto-generated full C API
+// (widgets, layouts, controls, XML UI, themes, dialogs, text editor, charts,
+// custom drawing) plus a safe DisplayList 2D canvas and Sans-IO event layer.
 namespace raven;
 
 import std;
+import .raw.constants;
+import .raw.api;
 import .display_list;
 import .shell;
 

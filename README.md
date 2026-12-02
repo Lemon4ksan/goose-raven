@@ -1,58 +1,102 @@
 # goose-raven
 
-Standalone Goose graphics, typography, texture, windowing, and Sans-IO event
-package (`namespace raven;`) dynamically backed by Raven v0.3.0
-(`raven.dll` / `libraven.so` / `libraven.dylib`).
+Standalone Goose bindings for [Raven](https://github.com/oscar-soirey/Raven)
+v0.3.0 (`namespace raven;`), combining auto-generated coverage of the full Raven
+C API (1,206 functions, 81 enums, 13 POD structs) with a safe 48-byte
+`DisplayList` 2D canvas and Sans-IO event/action/timer/error layer.
 
 ## Features
 
-- Zero link-time SDK dependency: discovers and loads Raven v0.3.0 at runtime
-  from an explicit path, `RAVEN_LIB_PATH`, the executable directory,
-  `vendor/raven/`, or the OS shared library search path.
-- Standalone 48-byte zero-padding `DisplayCmd` and `DisplayList` C-ABI layout
-  (`display_list.goose`) verified by `_Static_assert` in `shim/raven_bridge.c`.
-- Fail-closed `RavenLimits` enforcement on command counts, UTF-8 text buffer
-  bytes, clip nesting depth (max 64), and RGBA pixel dimensions (max 64 MiB).
-- Window management (canvas, custom header, browser chrome), clipboard,
-  cursor control, framebuffer RGBA capture, rounded-clip mask caching,
-  Sans-IO event ring polling, and deterministic test input injection.
-- Headless `GfxBackend.Null` support and pure-Goose `estimate_text_metrics_fallback`.
+- Zero link-time SDK dependency: discovers and loads Raven v0.3.0
+  (`raven.dll`, `libraven.so`, `libraven.dylib`) dynamically at runtime from an
+  explicit path, `RAVEN_LIB_PATH`, the executable directory, `vendor/raven/`, or
+  the OS shared library search path.
+- Auto-generated full Raven GUI API (`raw/constants.goose`, `raw/api.goose`,
+  `shim/raven_raw_gen.c`) produced directly from `Raven.h` by
+  `tools/gen_bindings.py` (adapted from `oscar-soirey/Raven` `tools/bindgen`):
+  windows, widgets, layouts, controls, themes, declarative XML UI, Raven Script,
+  text editor, charts/plots, dialogs, fonts, textures, `RPainter`, springs,
+  locale, and accessibility.
+- Static C11 ABI verification (`python tools/fetch_raven.py --verify-abi`) that
+  checks every generated function signature and struct field offset against
+  `Raven.h` under `-std=c11 -Wall -Wextra -Werror`.
+- Sans-IO bridges for XML/widget actions (`action_bind` / `poll_action`),
+  timers (`timer_create` / `poll_timer`), diagnostics (`error_capture_enable` /
+  `poll_error`), and canvas window events (`poll_event` + deterministic input
+  injection).
+- Optional 2D canvas renderer (`display_list.goose`, `shell.goose`): 48-byte
+  zero-padding `DisplayCmd` batches, fail-closed `RavenLimits`, rounded-clip
+  mask caching, framebuffer RGBA capture, and headless `GfxBackend.Null`.
+
+## Quick start
+
+```goose
+import raven from "github.com/Lemon4ksan/goose-raven@v0.1.0";
+
+fn main() {
+    let cfg = raven::GfxConfig {
+        backend:               raven::GfxBackend.Null,
+        headless:              true,
+        disable_render_thread: true,
+    };
+    assert(raven::gfx_init(cfg) == raven::GfxError.Ok);
+    defer raven::gfx_shutdown();
+
+    let xml = "<Window Title=\"Hi\" Width=\"480\" Height=\"320\"><VBox><Label Name=\"lbl\" Text=\"Hello\"/><Button Name=\"ok\" Text=\"Click\" OnClicked=\"go\"/></VBox></Window>";
+    let win = raven::Rwindow_create_from_xml(xml);
+    assert(win != raven::R_INVALID_ID);
+    defer raven::Rwindow_destroy(win);
+
+    assert(raven::action_bind("go"));
+    let btn = raven::Rwidget_find(win, "ok");
+    raven::Raction_fire("go", btn);
+
+    var sender: u32 = raven::R_INVALID_ID;
+    var name_buf: u8[64] = [0; 64];
+    let n, ok = raven::poll_action(sender, name_buf[..]);
+    assert(ok && n == 2);
+}
+```
 
 ## Package layout
 
 - `raven.goose` / `raven.build`: package entry point, lifecycle, fonts,
   `measure_text`, textures, and C11 sidecar build configuration.
-- `display_list.goose`: `DisplayCmd`, `DisplayList`, `TextMetrics`,
+- `raw/constants.goose` / `raw/api.goose`: generated Raven v0.3.0 defines,
+  enums, POD structs, and 1,206 `extern fn` declarations.
+- `display_list.goose`: 48-byte `DisplayCmd`, `DisplayList`, `TextMetrics`,
   `RavenLimits`, `GfxError`, `CMD_*` constants, and `dl_push_*` builders.
-- `shell.goose`: `GfxWindow`, `GfxEvent`, `submit_display_list`,
-  `capture_window_rgba`, `poll_event`, clipboard, cursor, and input injection.
-- `shim/raven_bridge.c`: C11 dynamic loader for all 82 pinned Raven v0.3.0
-  symbols with static ABI verification under `-DGOOSE_RAVEN_ABI_CHECK`.
+- `shell.goose`: canvas windows, `DisplayList` submission, RGBA capture,
+  clipboard, cursor, Sans-IO event/action/timer/error queues, and test input
+  injection.
+- `shim/raven_bridge.c` / `shim/raven_raw_gen.c`: C11 dynamic loader, canvas
+  bridge, and generated raw API trampoline.
 - `tools/fetch_raven.py`: SHA-256 verified Raven v0.3.0 fetcher and
   `--verify-abi` checker.
-- `tests/raven_test.goose`: `goose-lit` verification suite.
+- `tools/cparse.py` / `tools/gen_bindings.py`: Raven header parser and Goose
+  binding generator (`--check` verified in CI).
+- `examples/headless_ui_demo.goose`: standalone headless XML UI + 2D canvas demo.
+- `tests/`: native `goose-lit` suites (`raven_test.goose`,
+  `raven_raw_api_test.goose`).
 
-## Usage
+## Verification
 
-```goose
-import raven from "../goose-raven";
-```
-
-Fetch Raven v0.3.0 and verify the bridge ABI against `Raven.h`:
+Fetch Raven v0.3.0, verify ABI and generated bindings, and run all checks:
 
 ```bash
 python tools/fetch_raven.py --verify-abi
-```
-
-Run checks and tests:
-
-```bash
-goose format --check .
-goose check raven.goose
-goose-lit sloc . --smells
-goose-lit tests/raven_test.goose
+python tools/gen_bindings.py --check
+just license-check
+just fmt-check
+just check
+just shims
+just sloc
+just crap
+just test
+just example
 ```
 
 ## License
 
-Apache-2.0. See [LICENSE](LICENSE).
+`goose-raven` is licensed under the Apache License, Version 2.0. See
+[LICENSE](LICENSE) and [NOTICE](NOTICE) for details.

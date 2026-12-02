@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Lemon4ksan
 
-// Window creation (pure canvas, custom header, and minimal browser chrome),
-// DisplayList submission, framebuffer capture, Sans-IO event polling,
-// clipboard, cursor, and test input injection.
+// Window creation (canvas and custom header), DisplayList submission,
+// framebuffer capture, Sans-IO event/action/timer/error polling, clipboard,
+// cursor, and deterministic input injection.
 namespace raven;
 
 import std;
@@ -51,15 +51,10 @@ enum GfxEventKind {
     KeyDown,
     KeyUp,
     TextInput,
-    NavBack,
-    NavForward,
-    NavReload,
-    NavUrl,
 }
 
 struct GfxWindow {
-    handle:     u32  = WINDOW_HANDLE_NONE,
-    has_chrome: bool = false,
+    handle: u32 = WINDOW_HANDLE_NONE,
 }
 
 struct GfxEvent {
@@ -102,13 +97,8 @@ extern fn native_raven_create_canvas_window_ex(
     win_flags:  u32,
     out_handle: u32&,
 ) -> i32 = "goose_raven_create_canvas_window_ex";
-extern fn native_raven_create_browser_window(
-    title:       const u8[:],
-    width:       i32,
-    height:      i32,
-    initial_url: const u8[:],
-    out_handle:  u32&,
-) -> i32 = "goose_raven_create_browser_window";
+extern fn native_raven_window_raw_id(handle: u32) -> u32 = "goose_raven_window_raw_id";
+extern fn native_raven_canvas_raw_id(handle: u32) -> u32 = "goose_raven_canvas_raw_id";
 extern fn native_raven_destroy_window(handle: u32) = "goose_raven_destroy_window";
 extern fn native_raven_window_minimize(handle: u32) = "goose_raven_window_minimize";
 extern fn native_raven_window_maximize(handle: u32) = "goose_raven_window_maximize";
@@ -132,7 +122,6 @@ extern fn native_raven_clipboard_set(text: const u8[:]) = "goose_raven_clipboard
 extern fn native_raven_clipboard_get(dst: u8[:]) -> i32 = "goose_raven_clipboard_get";
 extern fn native_raven_set_window_title(handle: u32, title: const u8[:]) = "goose_raven_set_window_title";
 extern fn native_raven_set_window_clear_color(handle: u32, rgba: u32) = "goose_raven_set_window_clear_color";
-extern fn native_raven_set_url_bar_text(handle: u32, url: const u8[:]) = "goose_raven_set_url_bar_text";
 extern fn native_raven_window_size(handle: u32, out_w: i32&, out_h: i32&) -> i32 = "goose_raven_window_size";
 extern fn native_raven_canvas_rect(
     handle: u32,
@@ -151,11 +140,23 @@ extern fn native_raven_submit_display_list(
 extern fn native_raven_capture_begin(handle: u32, out_w: i32&, out_h: i32&) -> i32 = "goose_raven_capture_begin";
 extern fn native_raven_capture_finish(dst: u8[:]) -> i32 = "goose_raven_capture_finish";
 extern fn native_raven_capture_discard() = "goose_raven_capture_discard";
-extern fn native_raven_poll_event(
-    ev_out:      RawGfxEvent&,
-    url_dst:     u8[:],
-    url_len_out: i32&,
-) -> i32 = "goose_raven_poll_event";
+extern fn native_raven_poll_event(ev_out: RawGfxEvent&) -> i32 = "goose_raven_poll_event";
+extern fn native_raven_action_bind(name: const u8[:]) -> i32 = "goose_raven_action_bind";
+extern fn native_raven_poll_action(
+    out_sender:   u32&,
+    out_name:     u8[:],
+    out_name_len: i64&,
+) -> i32 = "goose_raven_poll_action";
+extern fn native_raven_timer_create(seconds: f64, repeat: i32) -> u32 = "goose_raven_timer_create";
+extern fn native_raven_timer_destroy(timer_id: u32) = "goose_raven_timer_destroy";
+extern fn native_raven_poll_timer(out_timer: u32&) -> i32 = "goose_raven_poll_timer";
+extern fn native_raven_error_capture_enable(enabled: i32) = "goose_raven_error_capture_enable";
+extern fn native_raven_poll_error(
+    out_code:       i32&,
+    out_severity:   i32&,
+    out_detail:     u8[:],
+    out_detail_len: i64&,
+) -> i32 = "goose_raven_poll_error";
 extern fn native_raven_inject_mouse_move(handle: u32, x: f32, y: f32) = "goose_raven_inject_mouse_move";
 extern fn native_raven_inject_mouse_button(
     handle:  u32,
@@ -181,10 +182,6 @@ fn gfx_event_kind_from_u32(k: u32) -> GfxEventKind {
     if k == 7 { return GfxEventKind.KeyDown; }
     if k == 8 { return GfxEventKind.KeyUp; }
     if k == 9 { return GfxEventKind.TextInput; }
-    if k == 10 { return GfxEventKind.NavBack; }
-    if k == 11 { return GfxEventKind.NavForward; }
-    if k == 12 { return GfxEventKind.NavReload; }
-    if k == 13 { return GfxEventKind.NavUrl; }
     return GfxEventKind.None;
 }
 
@@ -195,7 +192,7 @@ fn create_canvas_window(title: const u8[:], width: i32, height: i32) -> GfxWindo
     guard err == GfxError.Ok else {
         return GfxWindow { .. }, err;
     }
-    return GfxWindow { handle: h, has_chrome: false }, GfxError.Ok;
+    return GfxWindow { handle: h }, GfxError.Ok;
 }
 
 fn create_canvas_window_ex(
@@ -210,7 +207,15 @@ fn create_canvas_window_ex(
     guard err == GfxError.Ok else {
         return GfxWindow { .. }, err;
     }
-    return GfxWindow { handle: h, has_chrome: false }, GfxError.Ok;
+    return GfxWindow { handle: h }, GfxError.Ok;
+}
+
+fn window_raw_id(win: GfxWindow) -> u32 {
+    return native_raven_window_raw_id(win.handle);
+}
+
+fn canvas_raw_id(win: GfxWindow) -> u32 {
+    return native_raven_canvas_raw_id(win.handle);
 }
 
 fn window_minimize(win: GfxWindow) {
@@ -285,21 +290,6 @@ fn clipboard_get(out: u8[>..]&) -> bool {
     return true;
 }
 
-fn create_browser_window(
-    title:       const u8[:],
-    width:       i32,
-    height:      i32,
-    initial_url: const u8[:],
-) -> GfxWindow, GfxError {
-    var h: u32 = WINDOW_HANDLE_NONE;
-    let code = native_raven_create_browser_window(title, width, height, initial_url, h);
-    let err = gfx_error_from_code(code);
-    guard err == GfxError.Ok else {
-        return GfxWindow { .. }, err;
-    }
-    return GfxWindow { handle: h, has_chrome: true }, GfxError.Ok;
-}
-
 fn destroy_window(win: GfxWindow&) {
     if win.handle == WINDOW_HANDLE_NONE { return; }
     native_raven_destroy_window(win.handle);
@@ -312,10 +302,6 @@ fn set_window_title(win: GfxWindow, title: const u8[:]) {
 
 fn set_window_clear_color(win: GfxWindow, rgba: u32) {
     native_raven_set_window_clear_color(win.handle, rgba);
-}
-
-fn set_url_bar_text(win: GfxWindow, url: const u8[:]) {
-    native_raven_set_url_bar_text(win.handle, url);
 }
 
 fn window_size(win: GfxWindow) -> i32, i32, bool {
@@ -384,11 +370,9 @@ fn capture_window_rgba(win: GfxWindow, out_rgba: u8[>..]&) -> i32, i32, bool {
     return w, h, true;
 }
 
-fn poll_event(ev: GfxEvent&, url_out: u8[>..]&) -> bool {
+fn poll_event(ev: GfxEvent&) -> bool {
     var raw = RawGfxEvent { .. };
-    var url_stack: u8[4096] = [0; 4096];
-    var url_len:   i32      = 0;
-    let got = native_raven_poll_event(raw, url_stack[..], url_len);
+    let got = native_raven_poll_event(raw);
     guard got != 0 else { return false; }
 
     ev = GfxEvent {
@@ -403,13 +387,39 @@ fn poll_event(ev: GfxEvent&, url_out: u8[>..]&) -> bool {
         codepoint:       raw.codepoint,
         clicks_or_flags: raw.clicks_or_flags,
     };
-    if ev.kind == GfxEventKind.NavUrl {
-        if url_out.len > 0 { url_out.clear(); }
-        if url_len > 0 && url_len <= 4096 {
-            url_out.append(url_stack[0..url_len]);
-        }
-    }
     return true;
+}
+
+fn action_bind(name: const u8[:]) -> bool {
+    return native_raven_action_bind(name) != 0;
+}
+
+fn poll_action(out_sender: u32&, out_name: u8[:]) -> i64, bool {
+    var n: i64 = 0;
+    let ok = native_raven_poll_action(out_sender, out_name, n) != 0;
+    return n, ok;
+}
+
+fn timer_create(seconds: f64, repeat: bool = false) -> u32 {
+    return native_raven_timer_create(seconds, if repeat { 1 } else { 0 });
+}
+
+fn timer_destroy(timer_id: u32) {
+    native_raven_timer_destroy(timer_id);
+}
+
+fn poll_timer(out_timer: u32&) -> bool {
+    return native_raven_poll_timer(out_timer) != 0;
+}
+
+fn error_capture_enable(enabled: bool) {
+    native_raven_error_capture_enable(if enabled { 1 } else { 0 });
+}
+
+fn poll_error(out_code: i32&, out_severity: i32&, out_detail: u8[:]) -> i64, bool {
+    var n: i64 = 0;
+    let ok = native_raven_poll_error(out_code, out_severity, out_detail, n) != 0;
+    return n, ok;
 }
 
 fn inject_mouse_move(win: GfxWindow, x: f32, y: f32) {

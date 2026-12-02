@@ -10,4 +10,4 @@ jobs = auto
 timeout = 300
 exclude = vendor/, tools/, .gemini/
 cc = gcc
-cc_windows = tools/gcc_noavx.cmd
+cc_windows = gcc

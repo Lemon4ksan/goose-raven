@@ -1,0 +1,9 @@
+goose-raven
+Copyright 2026 Lemon4ksan (Komolov Arsenii)
+
+This product includes software adapted from oscar-soirey/Raven
+(https://github.com/oscar-soirey/Raven), licensed under the Apache License,
+Version 2.0:
+- tools/cparse.py is adapted from tools/bindgen/cparse.py in oscar-soirey/Raven.
+- raw/constants.goose, raw/api.goose, and shim/raven_raw_gen.c are generated
+  from the public Raven v0.3.0 C headers.

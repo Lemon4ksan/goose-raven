@@ -251,27 +251,28 @@ def verify_abi(repo_root: Path, vendor_dir: Path) -> int:
     if include_dir is None:
         print(f"error: Raven.h not found under {vendor_dir}", file=sys.stderr)
         return 1
-    shim = repo_root / "shim" / "raven_bridge.c"
-    if not shim.is_file():
-        print(f"error: {shim} does not exist", file=sys.stderr)
-        return 1
-
+    shims = [repo_root / "shim" / "raven_bridge.c", repo_root / "shim" / "raven_raw_gen.c"]
     cc = os.environ.get("CC") or os.environ.get("GOOSE_CC") or "gcc"
-    cmd = [
-        cc,
-        "-std=c11",
-        "-Wall",
-        "-Wextra",
-        "-Werror",
-        "-fsyntax-only",
-        "-DGOOSE_RAVEN_ABI_CHECK",
-        f"-I{include_dir}",
-        str(shim),
-    ]
-    res = subprocess.run(cmd, cwd=str(repo_root), check=False)
-    if res.returncode == 0:
+    for shim in shims:
+        if not shim.is_file():
+            print(f"error: {shim} does not exist", file=sys.stderr)
+            return 1
+        cmd = [
+            cc,
+            "-std=c11",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-fsyntax-only",
+            "-DGOOSE_RAVEN_ABI_CHECK",
+            f"-I{include_dir}",
+            str(shim),
+        ]
+        res = subprocess.run(cmd, cwd=str(repo_root), check=False)
+        if res.returncode != 0:
+            return res.returncode
         print(f"ABI check OK: {shim.relative_to(repo_root)} matches {include_dir / 'Raven.h'}")
-    return res.returncode
+    return 0
 
 
 def main() -> int:

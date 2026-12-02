@@ -146,11 +146,7 @@ enum {
     GR_EV_MOUSE_WHEEL = 6,
     GR_EV_KEY_DOWN    = 7,
     GR_EV_KEY_UP      = 8,
-    GR_EV_TEXT_INPUT  = 9,
-    GR_EV_NAV_BACK    = 10,
-    GR_EV_NAV_FORWARD = 11,
-    GR_EV_NAV_RELOAD  = 12,
-    GR_EV_NAV_URL     = 13
+    GR_EV_TEXT_INPUT  = 9
 };
 
 // ============================================================================
@@ -277,8 +273,11 @@ typedef RWindowCloseCallback  RavenCloseCb;
 typedef RWindowResizeCallback RavenResizeCb;
 typedef RWidgetEventCallback  RavenWidgetEventCb;
 typedef RWidgetDestroyCallback RavenWidgetDestroyCb;
-typedef RButtonClickedCallback RavenBtnClickCb;
-typedef RTextChangedCallback  RavenTextChangedCb;
+typedef RActionCallback        RavenActionCb;
+typedef RTimerCallback         RavenTimerCb;
+typedef RErrorCallback         RavenErrorCb;
+typedef RError                 RavenErrorArg;
+typedef RSeverity              RavenSeverityArg;
 typedef RPaintCallback        RavenPaintCb;
 typedef RMeasureCallback      RavenMeasureCb;
 #else
@@ -295,15 +294,18 @@ typedef int  (*RavenCloseCb)(GrRid window, void *user_data);
 typedef void (*RavenResizeCb)(GrRid window, int width, int height, void *user_data);
 typedef int  (*RavenWidgetEventCb)(GrRid widget, const RavenEventArg *event, void *user_data);
 typedef void (*RavenWidgetDestroyCb)(GrRid widget, void *user_data);
-typedef void (*RavenBtnClickCb)(GrRid button, void *user_data);
-typedef void (*RavenTextChangedCb)(GrRid text_input, const char *text, void *user_data);
+typedef void (*RavenActionCb)(GrRid sender, const char *action, void *user_data);
+typedef void (*RavenTimerCb)(GrRid timer, void *user_data);
+typedef int                    RavenErrorArg;
+typedef int                    RavenSeverityArg;
+typedef void (*RavenErrorCb)(RavenErrorArg code, RavenSeverityArg severity, const char *detail);
 typedef void (*RavenPaintCb)(GrRid widget, GrRPainter *painter, float width, float height, void *user_data);
 typedef void (*RavenMeasureCb)(GrRid widget, float *width, float *height, void *user_data);
 #endif
 
-// 82 pinned Raven v0.3.0 symbols.
+// Pinned core Raven v0.3.0 bridge symbols.
 typedef struct {
-    // Core / loop / clipboard (12)
+    // Core / loop / clipboard / actions / timers / errors (17)
     int         (*Rinit_ex)(const RavenInitDescArg *desc);
     void        (*Rshutdown)(void);
     const char *(*Rget_version)(void);
@@ -316,6 +318,11 @@ typedef struct {
     float       (*Rget_ui_scale)(void);
     void        (*Rclipboard_set_text)(const char *text);
     const char *(*Rclipboard_get_text)(void);
+    void        (*Raction_bind)(const char *name, RavenActionCb cb, void *user_data);
+    GrRid       (*Rtimer_create)(double seconds, int repeat, RavenTimerCb cb, void *user_data);
+    void        (*Rtimer_destroy)(GrRid timer);
+    int         (*Rtimer_is_valid)(GrRid timer);
+    void        (*Rerror_set_callback)(RavenErrorCb cb);
 
     // Windows (19)
     GrRid    (*Rwindow_create)(const char *title, int width, int height, GrRuint flags);
@@ -338,7 +345,7 @@ typedef struct {
     int         (*Rwindow_get_native_handle)(GrRid window, RavenNativeWindowArg *native);
     uint8_t    *(*Rwindow_capture)(GrRid window, int *width, int *height);
 
-    // Widgets & Chrome (20)
+    // Widgets (10)
     GrRid    (*Rwidget_create)(RavenWidgetTypeArg type);
     void        (*Rwidget_destroy)(GrRid widget);
     GrRid    (*Rwidget_add_child)(GrRid parent, GrRid child);
@@ -349,16 +356,6 @@ typedef struct {
     void        (*Rwidget_set_cursor)(GrRid widget, RavenCursorArg cursor);
     void        (*Rwidget_set_event_callback)(GrRid widget, RavenWidgetEventCb cb, void *user_data);
     void        (*Rwidget_set_destroy_callback)(GrRid widget, RavenWidgetDestroyCb cb, void *user_data);
-    void        (*Rslot_set_padding)(GrRid child, float left, float top, float right, float bottom);
-    void        (*Rslot_set_fill)(GrRid child, float coefficient);
-    void        (*Rslot_set_auto)(GrRid child);
-    void        (*Rpanel_set_spacing)(GrRid panel, float spacing);
-    GrRid    (*Rbutton_create)(const char *text);
-    void        (*Rbutton_set_clicked_callback)(GrRid button, RavenBtnClickCb cb, void *user_data);
-    void        (*Rtext_input_set_text)(GrRid text_input, const char *text);
-    const char *(*Rtext_input_get_text)(GrRid text_input);
-    void        (*Rtext_input_set_placeholder)(GrRid text_input, const char *text);
-    void        (*Rtext_input_set_committed_callback)(GrRid text_input, RavenTextChangedCb cb, void *user_data);
 
     // Custom Draw (12)
     void        (*Rcustom_set_paint_callback)(GrRid widget, RavenPaintCb cb, void *user_data);
@@ -490,16 +487,11 @@ static void gr_verify_raven_abi_signatures(GrRavenApi *a) {
     a->Rwidget_set_cursor = Rwidget_set_cursor;
     a->Rwidget_set_event_callback = Rwidget_set_event_callback;
     a->Rwidget_set_destroy_callback = Rwidget_set_destroy_callback;
-    a->Rslot_set_padding = Rslot_set_padding;
-    a->Rslot_set_fill = Rslot_set_fill;
-    a->Rslot_set_auto = Rslot_set_auto;
-    a->Rpanel_set_spacing = Rpanel_set_spacing;
-    a->Rbutton_create = Rbutton_create;
-    a->Rbutton_set_clicked_callback = Rbutton_set_clicked_callback;
-    a->Rtext_input_set_text = Rtext_input_set_text;
-    a->Rtext_input_get_text = Rtext_input_get_text;
-    a->Rtext_input_set_placeholder = Rtext_input_set_placeholder;
-    a->Rtext_input_set_committed_callback = Rtext_input_set_committed_callback;
+    a->Raction_bind = Raction_bind;
+    a->Rtimer_create = Rtimer_create;
+    a->Rtimer_destroy = Rtimer_destroy;
+    a->Rtimer_is_valid = Rtimer_is_valid;
+    a->Rerror_set_callback = Rerror_set_callback;
     a->Rcustom_set_paint_callback = Rcustom_set_paint_callback;
     a->Rcustom_set_measure_callback = Rcustom_set_measure_callback;
     a->Rdraw_rect = Rdraw_rect;
@@ -542,8 +534,11 @@ static void gr_verify_raven_abi_signatures(GrRavenApi *a) {
 
 #define GR_MAX_WINDOWS        16
 #define GR_EVENT_RING_CAP     1024
-#define GR_NAV_URL_SLOTS      16
-#define GR_NAV_URL_MAX        4096
+#define GR_ACTION_RING_CAP    256
+#define GR_ACTION_NAME_MAX    128
+#define GR_TIMER_RING_CAP     256
+#define GR_ERROR_RING_CAP     64
+#define GR_ERROR_DETAIL_MAX   256
 #define GR_MAX_CLIP_DEPTH     64
 #define GR_MAX_CSTR_BYTES     65536
 #define GR_MAX_PATH_BYTES     4096
@@ -593,17 +588,25 @@ typedef struct {
 } GrClipEntry;
 
 typedef struct {
+    uint32_t sender;
+    uint32_t name_len;
+    char     name[GR_ACTION_NAME_MAX];
+} GrQueuedAction;
+
+typedef struct {
+    int32_t  code;
+    int32_t  severity;
+    uint32_t detail_len;
+    char     detail[GR_ERROR_DETAIL_MAX];
+} GrQueuedError;
+
+typedef struct {
     int              active;
-    int              has_chrome;
     uint32_t         slot_index;
     uint32_t         generation;
     uint32_t         handle;
     GrRid         window_id;
     GrRid         canvas_id;
-    GrRid         url_input_id;
-    GrRid         btn_back_id;
-    GrRid         btn_forward_id;
-    GrRid         btn_reload_id;
     GrDisplayCmd *cmds;
     size_t           cmd_count;
     size_t           cmd_cap;
@@ -627,10 +630,15 @@ static struct {
     uint32_t         ev_head;
     uint32_t         ev_count;
     uint32_t         ev_dropped;
-    char             nav_urls[GR_NAV_URL_SLOTS][GR_NAV_URL_MAX];
-    uint32_t         nav_url_lens[GR_NAV_URL_SLOTS];
-    uint32_t         nav_url_seq[GR_NAV_URL_SLOTS];
-    uint32_t         nav_url_next;
+    GrQueuedAction   act_ring[GR_ACTION_RING_CAP];
+    uint32_t         act_head;
+    uint32_t         act_count;
+    uint32_t         timer_ring[GR_TIMER_RING_CAP];
+    uint32_t         timer_head;
+    uint32_t         timer_count;
+    GrQueuedError    err_ring[GR_ERROR_RING_CAP];
+    uint32_t         err_head;
+    uint32_t         err_count;
     uint8_t         *pending_capture;
     size_t           pending_capture_bytes;
     GrTexSource   src_tex[GR_SRC_TEX_SLOTS];
@@ -641,6 +649,9 @@ static struct {
     uint64_t         cache_tick;
     uint64_t         paint_frame_seq;
 } g_gfx;
+
+// Monotonic library generation counter for shim/raven_raw_gen.c symbol caching.
+static uint64_t g_lib_gen = 0;
 
 // Monotonic per-slot generation counters preserved across shutdown/init cycles
 // so stale window handles never collide with newly allocated windows.
@@ -829,6 +840,7 @@ static int try_open_lib(const char *path) {
         return 0;
     }
     g_gfx.lib_handle = h;
+    g_lib_gen++;
     return 1;
 #else
     void *h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
@@ -836,6 +848,7 @@ static int try_open_lib(const char *path) {
         return 0;
     }
     g_gfx.lib_handle = h;
+    g_lib_gen++;
     return 1;
 #endif
 }
@@ -850,9 +863,13 @@ static void close_lib(void) {
     dlclose(g_gfx.lib_handle);
 #endif
     g_gfx.lib_handle = NULL;
+    g_lib_gen++;
 }
 
 static int load_sym_raw(void *fn_ptr_out, const char *name) {
+    if (!g_gfx.lib_handle || !fn_ptr_out || !name) {
+        return 0;
+    }
 #ifdef _WIN32
     FARPROC raw = GetProcAddress(g_gfx.lib_handle, name);
     if (!raw) {
@@ -869,6 +886,23 @@ static int load_sym_raw(void *fn_ptr_out, const char *name) {
     memcpy(fn_ptr_out, &raw, sizeof(raw));
     return 1;
 #endif
+}
+
+static int discover_and_open_raven(const char *explicit_path);
+
+int goose_raven_internal_load_sym(void *fn_ptr_out, const char *name) {
+    return load_sym_raw(fn_ptr_out, name);
+}
+
+uint64_t goose_raven_internal_generation(void) {
+    return g_lib_gen;
+}
+
+int goose_raven_internal_ensure_lib(void) {
+    if (g_gfx.lib_handle) {
+        return 1;
+    }
+    return discover_and_open_raven("");
 }
 
 #define LOAD_SYM(field)                                  \
@@ -893,6 +927,11 @@ static int resolve_all_symbols(void) {
     LOAD_SYM(Rget_ui_scale);
     LOAD_SYM(Rclipboard_set_text);
     LOAD_SYM(Rclipboard_get_text);
+    LOAD_SYM(Raction_bind);
+    LOAD_SYM(Rtimer_create);
+    LOAD_SYM(Rtimer_destroy);
+    LOAD_SYM(Rtimer_is_valid);
+    LOAD_SYM(Rerror_set_callback);
 
     LOAD_SYM(Rwindow_create);
     LOAD_SYM(Rwindow_destroy);
@@ -924,16 +963,6 @@ static int resolve_all_symbols(void) {
     LOAD_SYM(Rwidget_set_cursor);
     LOAD_SYM(Rwidget_set_event_callback);
     LOAD_SYM(Rwidget_set_destroy_callback);
-    LOAD_SYM(Rslot_set_padding);
-    LOAD_SYM(Rslot_set_fill);
-    LOAD_SYM(Rslot_set_auto);
-    LOAD_SYM(Rpanel_set_spacing);
-    LOAD_SYM(Rbutton_create);
-    LOAD_SYM(Rbutton_set_clicked_callback);
-    LOAD_SYM(Rtext_input_set_text);
-    LOAD_SYM(Rtext_input_get_text);
-    LOAD_SYM(Rtext_input_set_placeholder);
-    LOAD_SYM(Rtext_input_set_committed_callback);
 
     LOAD_SYM(Rcustom_set_paint_callback);
     LOAD_SYM(Rcustom_set_measure_callback);
@@ -1072,14 +1101,9 @@ static void free_slot_buffers(GrWindowSlot *slot) {
 static void reset_slot(GrWindowSlot *slot) {
     free_slot_buffers(slot);
     slot->active = 0;
-    slot->has_chrome = 0;
     slot->handle = GR_HANDLE_NONE;
     slot->window_id = GR_R_INVALID_ID;
     slot->canvas_id = GR_R_INVALID_ID;
-    slot->url_input_id = GR_R_INVALID_ID;
-    slot->btn_back_id = GR_R_INVALID_ID;
-    slot->btn_forward_id = GR_R_INVALID_ID;
-    slot->btn_reload_id = GR_R_INVALID_ID;
     slot->last_canvas_w = 0.0f;
     slot->last_canvas_h = 0.0f;
 }
@@ -1242,70 +1266,58 @@ static int on_canvas_event(GrRid widget, const RavenEventArg *event, void *user_
     }
 }
 
-static void on_btn_back(GrRid btn, void *user_data) {
-    GrWindowSlot *slot = (GrWindowSlot *)user_data;
-    if (!slot || !slot->active || slot->btn_back_id != btn) {
+static void on_raven_action(GrRid sender, const char *action, void *user_data) {
+    (void)user_data;
+    if (!action) {
         return;
     }
-    GrGfxEvent ev;
-    memset(&ev, 0, sizeof(ev));
-    ev.kind = GR_EV_NAV_BACK;
-    ev.window_handle = slot->handle;
-    push_event(ev);
+    if (g_gfx.act_count >= GR_ACTION_RING_CAP) {
+        g_gfx.act_head = (g_gfx.act_head + 1u) % GR_ACTION_RING_CAP;
+        g_gfx.act_count--;
+    }
+    uint32_t tail = (g_gfx.act_head + g_gfx.act_count) % GR_ACTION_RING_CAP;
+    GrQueuedAction *qa = &g_gfx.act_ring[tail];
+    qa->sender = sender;
+    size_t n = strlen(action);
+    if (n >= GR_ACTION_NAME_MAX) {
+        n = GR_ACTION_NAME_MAX - 1;
+    }
+    memcpy(qa->name, action, n);
+    qa->name[n] = '\0';
+    qa->name_len = (uint32_t)n;
+    g_gfx.act_count++;
 }
 
-static void on_btn_forward(GrRid btn, void *user_data) {
-    GrWindowSlot *slot = (GrWindowSlot *)user_data;
-    if (!slot || !slot->active || slot->btn_forward_id != btn) {
-        return;
+static void on_raven_timer(GrRid timer, void *user_data) {
+    (void)user_data;
+    if (g_gfx.timer_count >= GR_TIMER_RING_CAP) {
+        g_gfx.timer_head = (g_gfx.timer_head + 1u) % GR_TIMER_RING_CAP;
+        g_gfx.timer_count--;
     }
-    GrGfxEvent ev;
-    memset(&ev, 0, sizeof(ev));
-    ev.kind = GR_EV_NAV_FORWARD;
-    ev.window_handle = slot->handle;
-    push_event(ev);
+    uint32_t tail = (g_gfx.timer_head + g_gfx.timer_count) % GR_TIMER_RING_CAP;
+    g_gfx.timer_ring[tail] = timer;
+    g_gfx.timer_count++;
 }
 
-static void on_btn_reload(GrRid btn, void *user_data) {
-    GrWindowSlot *slot = (GrWindowSlot *)user_data;
-    if (!slot || !slot->active || slot->btn_reload_id != btn) {
-        return;
+static void on_raven_error(RavenErrorArg code, RavenSeverityArg severity, const char *detail) {
+    if (g_gfx.err_count >= GR_ERROR_RING_CAP) {
+        g_gfx.err_head = (g_gfx.err_head + 1u) % GR_ERROR_RING_CAP;
+        g_gfx.err_count--;
     }
-    GrGfxEvent ev;
-    memset(&ev, 0, sizeof(ev));
-    ev.kind = GR_EV_NAV_RELOAD;
-    ev.window_handle = slot->handle;
-    push_event(ev);
-}
-
-static void on_url_committed(GrRid input, const char *text, void *user_data) {
-    GrWindowSlot *slot = (GrWindowSlot *)user_data;
-    if (!slot || !slot->active || !text || slot->url_input_id != input) {
-        return;
+    uint32_t tail = (g_gfx.err_head + g_gfx.err_count) % GR_ERROR_RING_CAP;
+    GrQueuedError *qe = &g_gfx.err_ring[tail];
+    qe->code = (int32_t)code;
+    qe->severity = (int32_t)severity;
+    size_t n = detail ? strlen(detail) : 0u;
+    if (n >= GR_ERROR_DETAIL_MAX) {
+        n = GR_ERROR_DETAIL_MAX - 1;
     }
-    uint32_t seq = (g_gfx.nav_url_next == 0u || g_gfx.nav_url_next > 0x7FFFFFFFu)
-        ? 1u
-        : g_gfx.nav_url_next;
-    g_gfx.nav_url_next = (seq == 0x7FFFFFFFu) ? 1u : (seq + 1u);
-    uint32_t url_slot = seq % GR_NAV_URL_SLOTS;
-    size_t n = strlen(text);
-    if (n >= GR_NAV_URL_MAX) {
-        n = GR_NAV_URL_MAX - 1;
-        while (n > 0 && (((uint8_t)text[n]) & 0xC0u) == 0x80u) {
-            n--;
-        }
+    if (n > 0u) {
+        memcpy(qe->detail, detail, n);
     }
-    memcpy(g_gfx.nav_urls[url_slot], text, n);
-    g_gfx.nav_urls[url_slot][n] = '\0';
-    g_gfx.nav_url_lens[url_slot] = (uint32_t)n;
-    g_gfx.nav_url_seq[url_slot] = seq;
-
-    GrGfxEvent ev;
-    memset(&ev, 0, sizeof(ev));
-    ev.kind = GR_EV_NAV_URL;
-    ev.window_handle = slot->handle;
-    ev.clicks_or_flags = (int32_t)seq;
-    push_event(ev);
+    qe->detail[n] = '\0';
+    qe->detail_len = (uint32_t)n;
+    g_gfx.err_count++;
 }
 
 // ============================================================================
@@ -2100,9 +2112,12 @@ int32_t goose_raven_init(
     g_gfx.ev_head = 0;
     g_gfx.ev_count = 0;
     g_gfx.ev_dropped = 0;
-    memset(g_gfx.nav_url_lens, 0, sizeof(g_gfx.nav_url_lens));
-    memset(g_gfx.nav_url_seq, 0, sizeof(g_gfx.nav_url_seq));
-    g_gfx.nav_url_next = 1u;
+    g_gfx.act_head = 0;
+    g_gfx.act_count = 0;
+    g_gfx.timer_head = 0;
+    g_gfx.timer_count = 0;
+    g_gfx.err_head = 0;
+    g_gfx.err_count = 0;
     g_gfx.pending_capture = NULL;
     g_gfx.pending_capture_bytes = 0;
     g_gfx.initialized = 1;
@@ -2536,12 +2551,10 @@ static GrRuint map_window_flags(uint32_t raven_flags) {
 
 static int32_t create_window_common(
     GrBytesRo title,
-    int32_t      width,
-    int32_t      height,
-    int          with_chrome,
-    uint32_t     win_flags,
-    GrBytesRo initial_url,
-    uint32_t    *out_handle
+    int32_t   width,
+    int32_t   height,
+    uint32_t  win_flags,
+    uint32_t *out_handle
 ) {
     write_u32(out_handle, GR_HANDLE_NONE);
     if (!g_gfx.initialized) {
@@ -2586,45 +2599,8 @@ static int32_t create_window_common(
         return GR_GFX_ERR_WINDOW_FAILED;
     }
 
-    GrRid root_vbox = GR_R_INVALID_ID;
-    GrRid top_hbox = GR_R_INVALID_ID;
-    GrRid b_back = GR_R_INVALID_ID;
-    GrRid b_fwd = GR_R_INVALID_ID;
-    GrRid b_rel = GR_R_INVALID_ID;
-    GrRid url_in = GR_R_INVALID_ID;
-    if (with_chrome) {
-        root_vbox = g_gfx.api.Rwidget_create((RavenWidgetTypeArg)GR_R_WIDGET_VBOX);
-        top_hbox = g_gfx.api.Rwidget_create((RavenWidgetTypeArg)GR_R_WIDGET_HBOX);
-        b_back = g_gfx.api.Rbutton_create("<");
-        b_fwd = g_gfx.api.Rbutton_create(">");
-        b_rel = g_gfx.api.Rbutton_create("Reload");
-        url_in = g_gfx.api.Rwidget_create((RavenWidgetTypeArg)GR_R_WIDGET_TEXT_INPUT);
-        if (!rid_valid(root_vbox) || !rid_valid(top_hbox)
-            || !rid_valid(b_back) || !rid_valid(b_fwd)
-            || !rid_valid(b_rel) || !rid_valid(url_in))
-        {
-            if (rid_valid(url_in))    { g_gfx.api.Rwidget_destroy(url_in); }
-            if (rid_valid(b_rel))     { g_gfx.api.Rwidget_destroy(b_rel); }
-            if (rid_valid(b_fwd))     { g_gfx.api.Rwidget_destroy(b_fwd); }
-            if (rid_valid(b_back))    { g_gfx.api.Rwidget_destroy(b_back); }
-            if (rid_valid(top_hbox))  { g_gfx.api.Rwidget_destroy(top_hbox); }
-            if (rid_valid(root_vbox)) { g_gfx.api.Rwidget_destroy(root_vbox); }
-            g_gfx.api.Rwidget_destroy(canvas);
-            g_gfx.api.Rwindow_destroy(win);
-            reset_slot(slot);
-            return GR_GFX_ERR_WINDOW_FAILED;
-        }
-    }
-
     slot->window_id = win;
     slot->canvas_id = canvas;
-    slot->has_chrome = with_chrome;
-    if (with_chrome) {
-        slot->url_input_id = url_in;
-        slot->btn_back_id = b_back;
-        slot->btn_forward_id = b_fwd;
-        slot->btn_reload_id = b_rel;
-    }
 
     g_gfx.api.Rcustom_set_paint_callback(canvas, on_canvas_paint, slot);
     g_gfx.api.Rcustom_set_measure_callback(canvas, on_canvas_measure, slot);
@@ -2632,52 +2608,7 @@ static int32_t create_window_common(
     g_gfx.api.Rwidget_set_event_callback(canvas, on_canvas_event, slot);
     g_gfx.api.Rwidget_set_destroy_callback(canvas, on_canvas_destroy, slot);
 
-    if (with_chrome) {
-        g_gfx.api.Rpanel_set_spacing(root_vbox, 0.0f);
-        g_gfx.api.Rpanel_set_spacing(top_hbox, 6.0f);
-
-        g_gfx.api.Rwidget_add_child(top_hbox, b_back);
-        g_gfx.api.Rwidget_add_child(top_hbox, b_fwd);
-        g_gfx.api.Rwidget_add_child(top_hbox, b_rel);
-        g_gfx.api.Rwidget_add_child(top_hbox, url_in);
-        g_gfx.api.Rslot_set_auto(b_back);
-        g_gfx.api.Rslot_set_auto(b_fwd);
-        g_gfx.api.Rslot_set_auto(b_rel);
-        g_gfx.api.Rslot_set_fill(url_in, 1.0f);
-
-        g_gfx.api.Rtext_input_set_placeholder(url_in, "https://...");
-        if (initial_url.data && initial_url.len > 0) {
-            char url_stack[1024];
-            int url_heap = 0;
-            char *curl = alloc_cstr_from_slice(
-                initial_url.data,
-                initial_url.len,
-                url_stack,
-                sizeof(url_stack),
-                &url_heap
-            );
-            g_gfx.api.Rtext_input_set_text(url_in, curl);
-            if (url_heap) {
-                free(curl);
-            }
-        }
-
-        g_gfx.api.Rbutton_set_clicked_callback(b_back, on_btn_back, slot);
-        g_gfx.api.Rbutton_set_clicked_callback(b_fwd, on_btn_forward, slot);
-        g_gfx.api.Rbutton_set_clicked_callback(b_rel, on_btn_reload, slot);
-        g_gfx.api.Rtext_input_set_committed_callback(url_in, on_url_committed, slot);
-
-        g_gfx.api.Rwidget_add_child(root_vbox, top_hbox);
-        g_gfx.api.Rslot_set_auto(top_hbox);
-        g_gfx.api.Rslot_set_padding(top_hbox, 6.0f, 6.0f, 6.0f, 6.0f);
-        g_gfx.api.Rwidget_add_child(root_vbox, canvas);
-        g_gfx.api.Rslot_set_fill(canvas, 1.0f);
-
-        g_gfx.api.Rwindow_set_content(win, root_vbox);
-    } else {
-        g_gfx.api.Rwindow_set_content(win, canvas);
-    }
-
+    g_gfx.api.Rwindow_set_content(win, canvas);
     g_gfx.api.Rwindow_set_close_callback(win, on_window_close, slot);
     g_gfx.api.Rwindow_set_resize_callback(win, on_window_resize, slot);
     g_gfx.api.Rwidget_focus(canvas);
@@ -2688,33 +2619,33 @@ static int32_t create_window_common(
 
 int32_t goose_raven_create_canvas_window(
     GrBytesRo title,
-    int32_t      width,
-    int32_t      height,
-    uint32_t    *out_handle
+    int32_t   width,
+    int32_t   height,
+    uint32_t *out_handle
 ) {
-    GrBytesRo empty = { NULL, 0 };
-    return create_window_common(title, width, height, 0, 0u, empty, out_handle);
+    return create_window_common(title, width, height, 0u, out_handle);
 }
 
 int32_t goose_raven_create_canvas_window_ex(
     GrBytesRo title,
-    int32_t      width,
-    int32_t      height,
-    uint32_t     win_flags,
-    uint32_t    *out_handle
+    int32_t   width,
+    int32_t   height,
+    uint32_t  win_flags,
+    uint32_t *out_handle
 ) {
-    GrBytesRo empty = { NULL, 0 };
-    return create_window_common(title, width, height, 0, win_flags, empty, out_handle);
+    return create_window_common(title, width, height, win_flags, out_handle);
 }
 
-int32_t goose_raven_create_browser_window(
-    GrBytesRo title,
-    int32_t      width,
-    int32_t      height,
-    GrBytesRo initial_url,
-    uint32_t    *out_handle
-) {
-    return create_window_common(title, width, height, 1, 0u, initial_url, out_handle);
+uint32_t goose_raven_window_raw_id(uint32_t handle) {
+    if (!g_gfx.initialized) { return GR_R_INVALID_ID; }
+    GrWindowSlot *slot = get_slot(handle);
+    return slot ? slot->window_id : GR_R_INVALID_ID;
+}
+
+uint32_t goose_raven_canvas_raw_id(uint32_t handle) {
+    if (!g_gfx.initialized) { return GR_R_INVALID_ID; }
+    GrWindowSlot *slot = get_slot(handle);
+    return slot ? slot->canvas_id : GR_R_INVALID_ID;
 }
 
 void goose_raven_window_minimize(uint32_t handle) {
@@ -2991,23 +2922,6 @@ void goose_raven_set_window_clear_color(uint32_t handle, uint32_t rgba) {
     g_gfx.api.Rwindow_set_clear_color(slot->window_id, r, g, b, a);
 }
 
-void goose_raven_set_url_bar_text(uint32_t handle, GrBytesRo url) {
-    if (!g_gfx.initialized) {
-        return;
-    }
-    GrWindowSlot *slot = get_slot(handle);
-    if (!slot || !slot->has_chrome || slot->url_input_id == GR_R_INVALID_ID) {
-        return;
-    }
-    char stack_buf[1024];
-    int heap_used = 0;
-    char *curl = alloc_cstr_from_slice(url.data, url.len, stack_buf, sizeof(stack_buf), &heap_used);
-    g_gfx.api.Rtext_input_set_text(slot->url_input_id, curl);
-    if (heap_used) {
-        free(curl);
-    }
-}
-
 int32_t goose_raven_window_size(uint32_t handle, int32_t *out_w, int32_t *out_h) {
     write_i32(out_w, 0);
     write_i32(out_h, 0);
@@ -3164,12 +3078,7 @@ int32_t goose_raven_capture_finish(GrBytesRw dst) {
     return status;
 }
 
-int32_t goose_raven_poll_event(
-    GrGfxEvent *ev_out,
-    GrBytesRw   url_dst,
-    int32_t       *url_len_out
-) {
-    write_i32(url_len_out, 0);
+int32_t goose_raven_poll_event(GrGfxEvent *ev_out) {
     if (!g_gfx.initialized || !ev_out || g_gfx.ev_count == 0) {
         return 0;
     }
@@ -3177,23 +3086,115 @@ int32_t goose_raven_poll_event(
     g_gfx.ev_head = (g_gfx.ev_head + 1u) % GR_EVENT_RING_CAP;
     g_gfx.ev_count--;
 
-    if (ev.kind == GR_EV_NAV_URL) {
-        uint32_t seq = (uint32_t)ev.clicks_or_flags;
-        uint32_t url_slot = seq % GR_NAV_URL_SLOTS;
-        if (seq > 0u && g_gfx.nav_url_seq[url_slot] == seq && url_dst.data && url_dst.len > 0) {
-            uint32_t n = g_gfx.nav_url_lens[url_slot];
-            if ((int64_t)n > url_dst.len) {
-                n = (uint32_t)url_dst.len;
-            }
-            if (n > 0) {
-                memcpy(url_dst.data, g_gfx.nav_urls[url_slot], n);
-            }
-            write_i32(url_len_out, (int32_t)n);
-        }
-        ev.clicks_or_flags = 0;
-    }
-
     memcpy(ev_out, &ev, sizeof(ev));
+    return 1;
+}
+
+int32_t goose_raven_action_bind(GrBytesRo name) {
+    if (!g_gfx.initialized || !name.data || name.len <= 0) {
+        return 0;
+    }
+    char stack_buf[256];
+    int heap_used = 0;
+    char *cname = alloc_cstr_from_slice(name.data, name.len, stack_buf, sizeof(stack_buf), &heap_used);
+    g_gfx.api.Raction_bind(cname, on_raven_action, NULL);
+    if (heap_used) {
+        free(cname);
+    }
+    return 1;
+}
+
+int32_t goose_raven_poll_action(
+    uint32_t *out_sender,
+    GrBytesRw out_name,
+    int64_t  *out_name_len
+) {
+    write_u32(out_sender, GR_R_INVALID_ID);
+    if (out_name_len) {
+        *out_name_len = 0;
+    }
+    if (!g_gfx.initialized || g_gfx.act_count == 0) {
+        return 0;
+    }
+    GrQueuedAction qa = g_gfx.act_ring[g_gfx.act_head];
+    g_gfx.act_head = (g_gfx.act_head + 1u) % GR_ACTION_RING_CAP;
+    g_gfx.act_count--;
+
+    write_u32(out_sender, qa.sender);
+    int64_t n = 0;
+    if (out_name.data && out_name.len > 0 && qa.name_len > 0) {
+        n = (int64_t)qa.name_len < out_name.len ? (int64_t)qa.name_len : out_name.len;
+        memcpy(out_name.data, qa.name, (size_t)n);
+    }
+    if (out_name_len) {
+        *out_name_len = n;
+    }
+    return 1;
+}
+
+uint32_t goose_raven_timer_create(double seconds, int32_t repeat) {
+    if (!g_gfx.initialized || seconds < 0.0) {
+        return GR_R_INVALID_ID;
+    }
+    return g_gfx.api.Rtimer_create(seconds, repeat ? GR_R_TRUE : GR_R_FALSE, on_raven_timer, NULL);
+}
+
+void goose_raven_timer_destroy(uint32_t timer_id) {
+    if (!g_gfx.initialized || timer_id == GR_R_INVALID_ID) {
+        return;
+    }
+    if (g_gfx.api.Rtimer_is_valid(timer_id)) {
+        g_gfx.api.Rtimer_destroy(timer_id);
+    }
+}
+
+int32_t goose_raven_poll_timer(uint32_t *out_timer) {
+    write_u32(out_timer, GR_R_INVALID_ID);
+    if (!g_gfx.initialized || g_gfx.timer_count == 0) {
+        return 0;
+    }
+    uint32_t tid = g_gfx.timer_ring[g_gfx.timer_head];
+    g_gfx.timer_head = (g_gfx.timer_head + 1u) % GR_TIMER_RING_CAP;
+    g_gfx.timer_count--;
+    write_u32(out_timer, tid);
+    return 1;
+}
+
+void goose_raven_error_capture_enable(int32_t enabled) {
+    if (!g_gfx.initialized) {
+        return;
+    }
+    g_gfx.api.Rerror_set_callback(enabled ? on_raven_error : NULL);
+}
+
+int32_t goose_raven_poll_error(
+    int32_t  *out_code,
+    int32_t  *out_severity,
+    GrBytesRw out_detail,
+    int64_t  *out_detail_len
+) {
+    write_i32(out_code, 0);
+    write_i32(out_severity, 0);
+    if (out_detail_len) {
+        *out_detail_len = 0;
+    }
+    if (!g_gfx.initialized || g_gfx.err_count == 0) {
+        return 0;
+    }
+    GrQueuedError qe = g_gfx.err_ring[g_gfx.err_head];
+    g_gfx.err_head = (g_gfx.err_head + 1u) % GR_ERROR_RING_CAP;
+    g_gfx.err_count--;
+
+    write_i32(out_code, qe.code);
+    write_i32(out_severity, qe.severity);
+    int64_t n = 0;
+    if (out_detail.data && out_detail.len > 0 && qe.detail_len > 0) {
+        n = (int64_t)qe.detail_len < out_detail.len ? (int64_t)qe.detail_len : out_detail.len;
+        memcpy(out_detail.data, qe.detail, (size_t)n);
+    }
+    if (out_detail_len) {
+        *out_detail_len = n;
+    }
     return 1;
 }
 
