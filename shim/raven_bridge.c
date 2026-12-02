@@ -1020,6 +1020,7 @@ static int discover_and_open_raven(const char *explicit_path) {
             HMODULE h = LoadLibraryW(wenv);
             if (h) {
                 g_gfx.lib_handle = h;
+                g_lib_gen++;
                 return 1;
             }
         }
