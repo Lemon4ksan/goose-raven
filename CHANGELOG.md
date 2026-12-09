@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.0](https://github.com/Lemon4ksan/goose-raven/compare/v0.1.0...v0.2.0) (2026-12-09)
+
+
+### Features
+
+* add blurred CMD_SHADOW cache and raw DisplayList submission ([#2](https://github.com/Lemon4ksan/goose-raven/issues/2)) ([d053a15](https://github.com/Lemon4ksan/goose-raven/commit/d053a159d87de3be4b8cff8e7305659fead5a65e))
+
 ## 0.1.0 (2026-12-02)
 
 
