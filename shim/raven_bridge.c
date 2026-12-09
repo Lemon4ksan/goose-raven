@@ -548,6 +548,8 @@ static void gr_verify_raven_abi_signatures(GrRavenApi *a) {
 #define GR_SRC_TEX_MAX_SINGLE (16u * 1024u * 1024u)
 #define GR_SRC_TEX_MAX_TOTAL  (64u * 1024u * 1024u)
 #define GR_MASK_CACHE_SLOTS   256
+#define GR_SHADOW_CACHE_SLOTS 64
+#define GR_SHADOW_MAX_DIM     256
 #define GR_DEFERRED_TEX_CAP   512
 #define GR_MAX_AFFECT_CLIPS   4
 
@@ -573,6 +575,18 @@ typedef struct {
     uint64_t last_use;
     uint64_t last_frame;
 } GrMaskEntry;
+
+typedef struct {
+    int      active;
+    int32_t  q_w;
+    int32_t  q_h;
+    int32_t  q_r;
+    int32_t  q_blur;
+    int32_t  pad_px;
+    GrRid    tex;
+    uint64_t last_use;
+    uint64_t last_frame;
+} GrShadowEntry;
 
 typedef struct {
     GrRid tex_id;
@@ -644,6 +658,7 @@ static struct {
     GrTexSource   src_tex[GR_SRC_TEX_SLOTS];
     size_t           src_tex_bytes;
     GrMaskEntry   mask_cache[GR_MASK_CACHE_SLOTS];
+    GrShadowEntry shadow_cache[GR_SHADOW_CACHE_SLOTS];
     GrDeferredTex deferred_tex[GR_DEFERRED_TEX_CAP];
     int              deferred_tex_count;
     uint64_t         cache_tick;
@@ -1546,6 +1561,12 @@ static void tex_cache_shutdown(void) {
         }
         memset(&g_gfx.mask_cache[i], 0, sizeof(g_gfx.mask_cache[i]));
     }
+    for (int i = 0; i < GR_SHADOW_CACHE_SLOTS; i++) {
+        if (g_gfx.shadow_cache[i].active && rid_valid(g_gfx.shadow_cache[i].tex)) {
+            g_gfx.api.Rtexture_destroy(g_gfx.shadow_cache[i].tex);
+        }
+        memset(&g_gfx.shadow_cache[i], 0, sizeof(g_gfx.shadow_cache[i]));
+    }
     for (int i = 0; i < GR_SRC_TEX_SLOTS; i++) {
         if (g_gfx.src_tex[i].rgba) {
             free(g_gfx.src_tex[i].rgba);
@@ -1830,6 +1851,238 @@ static GrRid resolve_rounded_clipped_image(
     return masked;
 }
 
+static float gr_erf_approx(float x) {
+    float s = (x < 0.0f) ? -1.0f : 1.0f;
+    float t = gr_fabsf(x);
+    if (t > 6.0f) {
+        return s;
+    }
+    float p = 1.0f + t * (0.278393f + t * (0.230389f + t * (0.000972f + t * 0.078108f)));
+    float p2 = p * p;
+    float p4 = p2 * p2;
+    return s * (1.0f - 1.0f / p4);
+}
+
+static float shadow_erf_box_1d(float p, float half_ext, float inv_s2) {
+    float a = gr_erf_approx((p + half_ext) * inv_s2);
+    float b = gr_erf_approx((p - half_ext) * inv_s2);
+    float v = 0.5f * (a - b);
+    if (v < 0.0f) { return 0.0f; }
+    if (v > 1.0f) { return 1.0f; }
+    return v;
+}
+
+static float shadow_rounded_alpha(
+    float lx,
+    float ly,
+    float hw,
+    float hh,
+    float rr,
+    float sigma,
+    float inv_s2
+) {
+    if (rr < 0.5f) {
+        return shadow_erf_box_1d(lx, hw, inv_s2) * shadow_erf_box_1d(ly, hh, inv_s2);
+    }
+    float span = 2.5f * sigma;
+    float y_lo = ly - span;
+    float y_hi = ly + span;
+    if (y_lo < -hh) { y_lo = -hh; }
+    if (y_hi > hh) { y_hi = hh; }
+    if (y_hi <= y_lo) {
+        return 0.0f;
+    }
+    const int kSlices = 8;
+    float dy = (y_hi - y_lo) / (float)kSlices;
+    float inner_h = hh - rr;
+    float inner_w = hw - rr;
+    if (inner_h < 0.0f) { inner_h = 0.0f; }
+    if (inner_w < 0.0f) { inner_w = 0.0f; }
+    float sum = 0.0f;
+    for (int s = 0; s < kSlices; s++) {
+        float ya = y_lo + (float)s * dy;
+        float yb = ya + dy;
+        float ym = 0.5f * (ya + yb);
+        float ay = gr_fabsf(ym);
+        float row_hw = hw;
+        if (ay > inner_h) {
+            float cy = ay - inner_h;
+            float r2 = rr * rr - cy * cy;
+            row_hw = inner_w + ((r2 > 0.0f) ? gr_sqrtf(r2) : 0.0f);
+        }
+        float wy = 0.5f * (gr_erf_approx((yb - ly) * inv_s2) - gr_erf_approx((ya - ly) * inv_s2));
+        if (wy > 0.0f) {
+            sum += wy * shadow_erf_box_1d(lx, row_hw, inv_s2);
+        }
+    }
+    if (sum < 0.0f) { return 0.0f; }
+    if (sum > 1.0f) { return 1.0f; }
+    return sum;
+}
+
+static GrRid resolve_blurred_shadow_tex(
+    float   w,
+    float   h,
+    float   rr,
+    float   blur,
+    int32_t pad_px
+) {
+    float pad = (float)pad_px;
+    float tot_w = w + 2.0f * pad;
+    float tot_h = h + 2.0f * pad;
+    if (!(tot_w > 0.0f && tot_w < 1e30f) || !(tot_h > 0.0f && tot_h < 1e30f)) {
+        return GR_R_INVALID_ID;
+    }
+
+    int32_t qw = gr_q_halfpx(w);
+    int32_t qh = gr_q_halfpx(h);
+    int32_t qr = gr_q_halfpx(rr);
+    int32_t qb = gr_q_halfpx(blur);
+
+    for (int i = 0; i < GR_SHADOW_CACHE_SLOTS; i++) {
+        GrShadowEntry *e = &g_gfx.shadow_cache[i];
+        if (e->active
+            && e->q_w == qw
+            && e->q_h == qh
+            && e->q_r == qr
+            && e->q_blur == qb
+            && e->pad_px == pad_px)
+        {
+            e->last_use = ++g_gfx.cache_tick;
+            e->last_frame = g_gfx.paint_frame_seq;
+            return e->tex;
+        }
+    }
+
+    int slot_idx = -1;
+    uint64_t oldest = UINT64_MAX;
+    for (int i = 0; i < GR_SHADOW_CACHE_SLOTS; i++) {
+        if (!g_gfx.shadow_cache[i].active) {
+            slot_idx = i;
+            break;
+        }
+        if (g_gfx.shadow_cache[i].last_frame < g_gfx.paint_frame_seq
+            && g_gfx.shadow_cache[i].last_use < oldest)
+        {
+            oldest = g_gfx.shadow_cache[i].last_use;
+            slot_idx = i;
+        }
+    }
+    if (slot_idx < 0 && !deferred_tex_has_capacity()) {
+        return GR_R_INVALID_ID;
+    }
+
+    float max_dim = (tot_w > tot_h) ? tot_w : tot_h;
+    float scale = (max_dim > (float)GR_SHADOW_MAX_DIM) ? ((float)GR_SHADOW_MAX_DIM / max_dim) : 1.0f;
+    int out_w = (int)(tot_w * scale + 0.5f);
+    int out_h = (int)(tot_h * scale + 0.5f);
+    if (out_w < 8) { out_w = 8; }
+    if (out_h < 8) { out_h = 8; }
+
+    size_t dst_bytes = (size_t)out_w * (size_t)out_h * 4u;
+    uint8_t *dst = (uint8_t *)malloc(dst_bytes);
+    if (!dst) {
+        return GR_R_INVALID_ID;
+    }
+
+    float sigma = blur * 0.5f;
+    float inv_s2 = 1.0f / (sigma * 1.41421356f);
+    float hw = w * 0.5f;
+    float hh = h * 0.5f;
+    float inv_ow = 1.0f / (float)out_w;
+    float inv_oh = 1.0f / (float)out_h;
+
+    for (int py = 0; py < out_h; py++) {
+        float ly = (((float)py + 0.5f) * inv_oh - 0.5f) * tot_h;
+        uint8_t *row = dst + (size_t)py * (size_t)out_w * 4u;
+        for (int px = 0; px < out_w; px++) {
+            float lx = (((float)px + 0.5f) * inv_ow - 0.5f) * tot_w;
+            float cov = shadow_rounded_alpha(lx, ly, hw, hh, rr, sigma, inv_s2);
+            float af = cov * 255.0f + 0.5f;
+            if (af < 0.0f) { af = 0.0f; }
+            if (af > 255.0f) { af = 255.0f; }
+            uint8_t *dp = row + (size_t)px * 4u;
+            dp[0] = 255u;
+            dp[1] = 255u;
+            dp[2] = 255u;
+            dp[3] = (uint8_t)af;
+        }
+    }
+
+    GrRid tex = g_gfx.api.Rtexture_create_from_pixels(dst, out_w, out_h);
+    free(dst);
+    if (!rid_valid(tex)) {
+        return GR_R_INVALID_ID;
+    }
+
+    if (slot_idx >= 0) {
+        GrShadowEntry *e = &g_gfx.shadow_cache[slot_idx];
+        if (e->active && rid_valid(e->tex)) {
+            (void)deferred_tex_enqueue(e->tex);
+        }
+        e->active = 1;
+        e->q_w = qw;
+        e->q_h = qh;
+        e->q_r = qr;
+        e->q_blur = qb;
+        e->pad_px = pad_px;
+        e->tex = tex;
+        e->last_use = ++g_gfx.cache_tick;
+        e->last_frame = g_gfx.paint_frame_seq;
+    } else if (!deferred_tex_enqueue(tex)) {
+        return GR_R_INVALID_ID;
+    }
+    return tex;
+}
+
+static void draw_blurred_shadow(
+    GrRPainter         *painter,
+    const GrDisplayCmd *c,
+    float               r,
+    float               g,
+    float               b,
+    float               a
+) {
+    if (!(c->w > 0.0f && c->w < 1e30f) || !(c->h > 0.0f && c->h < 1e30f) || !(a > 0.001f)) {
+        return;
+    }
+    if ((c->x - c->x) != 0.0f || (c->y - c->y) != 0.0f) {
+        return;
+    }
+    float blur = (c->p1 > 0.0f) ? c->p1 : 0.0f;
+    float max_r = 0.5f * ((c->w < c->h) ? c->w : c->h);
+    float rr = (c->p0 > 0.0f) ? c->p0 : 0.0f;
+    if (rr > max_r) { rr = max_r; }
+
+    if (blur <= 0.5f) {
+        g_gfx.api.Rdraw_rect(painter, c->x, c->y, c->w, c->h, rr, r, g, b, a);
+        return;
+    }
+    if (blur > 256.0f) { blur = 256.0f; }
+    int32_t pad_px = (int32_t)(blur * 1.5f + 0.999f);
+    if (pad_px < 2) { pad_px = 2; }
+    if (pad_px > 128) { pad_px = 128; }
+    float pad = (float)pad_px;
+
+    GrRid tex = resolve_blurred_shadow_tex(c->w, c->h, rr, blur, pad_px);
+    if (rid_valid(tex)) {
+        g_gfx.api.Rdraw_image(
+            painter,
+            tex,
+            c->x - pad,
+            c->y - pad,
+            c->w + 2.0f * pad,
+            c->h + 2.0f * pad,
+            r,
+            g,
+            b,
+            a
+        );
+        return;
+    }
+    g_gfx.api.Rdraw_shadow(painter, c->x, c->y, c->w, c->h, rr, blur, r, g, b, a);
+}
+
 static void draw_rect_with_rounded_clips(
     GrRPainter        *painter,
     const GrDisplayCmd *c,
@@ -1933,7 +2186,7 @@ static void on_canvas_paint(
                 break;
 
             case GR_CMD_SHADOW:
-                g_gfx.api.Rdraw_shadow(painter, c->x, c->y, c->w, c->h, c->p0, c->p1, r, g, b, a);
+                draw_blurred_shadow(painter, c, r, g, b, a);
                 break;
 
             case GR_CMD_LINE:
@@ -2968,27 +3221,25 @@ int32_t goose_raven_canvas_rect(
     return 1;
 }
 
-int32_t goose_raven_submit_display_list(
-    uint32_t     handle,
-    GrCmdsRo  cmds,
-    GrBytesRo text_buf,
-    uint32_t     max_cmds,
-    uint32_t     max_text_bytes
+static int32_t submit_display_list_raw(
+    uint32_t    handle,
+    const void *cmds_data,
+    size_t      n_cmds,
+    GrBytesRo   text_buf,
+    uint32_t    max_cmds,
+    uint32_t    max_text_bytes
 ) {
-    if (!g_gfx.initialized) {
-        return GR_GFX_ERR_NOT_INIT;
-    }
     GrWindowSlot *slot = get_slot(handle);
     if (!slot) {
         return GR_GFX_ERR_INVALID_ARG;
     }
-    if (cmds.len < 0 || text_buf.len < 0) {
+    if (text_buf.len < 0) {
         return GR_GFX_ERR_INVALID_ARG;
     }
-    if ((uint64_t)cmds.len > (uint64_t)max_cmds || (uint64_t)text_buf.len > (uint64_t)max_text_bytes) {
+    if ((uint64_t)n_cmds > (uint64_t)max_cmds || (uint64_t)text_buf.len > (uint64_t)max_text_bytes) {
         return GR_GFX_ERR_LIMIT_EXCEEDED;
     }
-    if (cmds.len > 0 && !cmds.data) {
+    if (n_cmds > 0 && !cmds_data) {
         return GR_GFX_ERR_INVALID_ARG;
     }
     if (text_buf.len > 0 && !text_buf.data) {
@@ -2997,7 +3248,6 @@ int32_t goose_raven_submit_display_list(
 
     // Grow both buffers before mutating frame counts or copying payloads so
     // an allocation failure leaves the previously committed frame intact.
-    size_t n_cmds = (size_t)cmds.len;
     size_t n_text = (size_t)text_buf.len;
     if (n_cmds > slot->cmd_cap) {
         if (n_cmds > (SIZE_MAX / sizeof(GrDisplayCmd))) {
@@ -3019,7 +3269,7 @@ int32_t goose_raven_submit_display_list(
         slot->text_cap = n_text;
     }
     if (n_cmds > 0) {
-        memcpy(slot->cmds, cmds.data, n_cmds * sizeof(GrDisplayCmd));
+        memcpy(slot->cmds, cmds_data, n_cmds * sizeof(GrDisplayCmd));
     }
     if (n_text > 0) {
         memcpy(slot->text_buf, text_buf.data, n_text);
@@ -3030,6 +3280,56 @@ int32_t goose_raven_submit_display_list(
     g_gfx.api.Rwidget_invalidate(slot->canvas_id);
     g_gfx.api.Rwindow_request_redraw(slot->window_id);
     return GR_GFX_OK;
+}
+
+int32_t goose_raven_submit_display_list(
+    uint32_t     handle,
+    GrCmdsRo  cmds,
+    GrBytesRo text_buf,
+    uint32_t     max_cmds,
+    uint32_t     max_text_bytes
+) {
+    if (!g_gfx.initialized) {
+        return GR_GFX_ERR_NOT_INIT;
+    }
+    if (cmds.len < 0 || (cmds.len > 0 && !cmds.data)) {
+        return GR_GFX_ERR_INVALID_ARG;
+    }
+    return submit_display_list_raw(
+        handle,
+        cmds.data,
+        (size_t)cmds.len,
+        text_buf,
+        max_cmds,
+        max_text_bytes
+    );
+}
+
+int32_t goose_raven_submit_display_list_bytes(
+    uint32_t  handle,
+    GrBytesRo cmd_bytes,
+    GrBytesRo text_buf,
+    uint32_t  max_cmds,
+    uint32_t  max_text_bytes
+) {
+    if (!g_gfx.initialized) {
+        return GR_GFX_ERR_NOT_INIT;
+    }
+    if (cmd_bytes.len < 0 || (cmd_bytes.len > 0 && !cmd_bytes.data)) {
+        return GR_GFX_ERR_INVALID_ARG;
+    }
+    if ((cmd_bytes.len % (int64_t)sizeof(GrDisplayCmd)) != 0) {
+        return GR_GFX_ERR_INVALID_ARG;
+    }
+    size_t n_cmds = (size_t)cmd_bytes.len / sizeof(GrDisplayCmd);
+    return submit_display_list_raw(
+        handle,
+        cmd_bytes.data,
+        n_cmds,
+        text_buf,
+        max_cmds,
+        max_text_bytes
+    );
 }
 
 int32_t goose_raven_capture_begin(uint32_t handle, int32_t *out_w, int32_t *out_h) {

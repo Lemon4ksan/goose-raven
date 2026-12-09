@@ -10,6 +10,7 @@
 // RUN: goose build -o %t.exe %s
 // RUN: %t.exe
 import std;
+import binary;
 import raven from "..";
 import lit from "github.com/Lemon4ksan/goose-lit@v0.1.0";
 
@@ -417,6 +418,146 @@ fn test_headless_null_backend_batch_and_events(t: lit::T&) {
     raven::texture_destroy(tex);
 }
 
+fn append_display_cmd_le(out: u8[>..]&, c: raven::DisplayCmd) {
+    binary::write_u32le(out, c.kind);
+    binary::write_u32le(out, c.flags);
+    binary::write_f32le(out, c.x);
+    binary::write_f32le(out, c.y);
+    binary::write_f32le(out, c.w);
+    binary::write_f32le(out, c.h);
+    binary::write_f32le(out, c.p0);
+    binary::write_f32le(out, c.p1);
+    binary::write_u32le(out, c.rgba);
+    binary::write_u32le(out, c.resource_id);
+    binary::write_u32le(out, c.text_start);
+    binary::write_u32le(out, c.text_len);
+}
+
+fn test_raw_submit_and_blurred_shadows(t: lit::T&) {
+    let null_win = raven::GfxWindow { .. };
+    var empty_cmds: raven::DisplayCmd[>..] = [];
+    t.assert_true(
+        raven::submit_display_cmds(null_win, empty_cmds[..], "") == raven::GfxError.NotInitialized,
+        "submit_display_cmds before init returns NotInitialized",
+    );
+    t.assert_true(
+        raven::submit_display_list_bytes(null_win, "", "") == raven::GfxError.NotInitialized,
+        "submit_display_list_bytes before init returns NotInitialized",
+    );
+
+    let cfg = raven::GfxConfig {
+        backend:               raven::GfxBackend.Null,
+        headless:              true,
+        disable_render_thread: true,
+    };
+    let ierr = raven::gfx_init(cfg);
+    if ierr == raven::GfxError.LibraryNotFound {
+        lit::skip(t, "Raven shared library not present; shadow/raw-submit check skipped");
+        return;
+    }
+    t.assert_true(ierr == raven::GfxError.Ok, "gfx_init ok for shadow/raw-submit test");
+    defer raven::gfx_shutdown();
+
+    var win, werr = raven::create_canvas_window("Shadow & Raw Submit", 640, 480);
+    t.assert_true(werr == raven::GfxError.Ok, "window created");
+
+    let bad_bytes: u8[3] = [1, 2, 3];
+    t.assert_true(
+        raven::submit_display_list_bytes(win, bad_bytes[..], "") == raven::GfxError.InvalidArg,
+        "submit_display_list_bytes rejects non-48-byte aligned payload",
+    );
+
+    var cmds: raven::DisplayCmd[>..] = [];
+    cmds.push(raven::DisplayCmd { kind: raven::CMD_RECT, w: 640.0, h: 480.0, rgba: 0x1E1E2EFF });
+    cmds.push(raven::DisplayCmd {
+        kind: raven::CMD_SHADOW,
+        x:    12.0,
+        y:    16.0,
+        w:    120.0,
+        h:    64.0,
+        p0:   10.0,
+        p1:   18.0,
+        rgba: 0x00000066,
+    });
+    t.assert_true(
+        raven::submit_display_cmds(win, cmds[..], "") == raven::GfxError.Ok,
+        "submit_display_cmds ok",
+    );
+    t.assert_true(raven::gfx_draw_frame(), "draw_frame after submit_display_cmds ok");
+
+    var packed: u8[>..] = [];
+    for c in cmds {
+        append_display_cmd_le(packed, c);
+    }
+    let tiny_lim = raven::RavenLimits {
+        max_display_cmds:       1,
+        max_display_text_bytes: 1024,
+        max_clip_depth:         16,
+    };
+    t.assert_true(
+        raven::submit_display_list_bytes(win, packed[..], "", tiny_lim)
+            == raven::GfxError.LimitExceeded,
+        "submit_display_list_bytes enforces max_display_cmds",
+    );
+
+    // Exercise zero-blur, sharp blurred, rounded blurred, same-q_blur distinct-pad,
+    // non-finite/negative fail-closed inputs, and >64 shadow cache saturation across 3 frames.
+    packed.clear();
+    let nan_f = binary::f32_of_bits(0x7FC00000);
+    let inf_f = binary::f32_of_bits(0x7F800000);
+    append_display_cmd_le(
+        packed,
+        raven::DisplayCmd { kind: raven::CMD_SHADOW, x: 4.0, y: 4.0, w: 40.0, h: 20.0, p0: 4.0, p1: 0.0, rgba: 0x00000080 },
+    );
+    append_display_cmd_le(
+        packed,
+        raven::DisplayCmd { kind: raven::CMD_SHADOW, x: 20.0, y: 24.0, w: 80.0, h: 32.0, p0: 0.0, p1: 8.0, rgba: 0x11223344 },
+    );
+    append_display_cmd_le(
+        packed,
+        raven::DisplayCmd { kind: raven::CMD_SHADOW, x: 10.0, y: 10.0, w: 60.0, h: 30.0, p0: 4.0, p1: 2.0, rgba: 0x00000055 },
+    );
+    append_display_cmd_le(
+        packed,
+        raven::DisplayCmd { kind: raven::CMD_SHADOW, x: 10.0, y: 50.0, w: 60.0, h: 30.0, p0: 4.0, p1: 2.2, rgba: 0x00000055 },
+    );
+    append_display_cmd_le(
+        packed,
+        raven::DisplayCmd { kind: raven::CMD_SHADOW, x: nan_f, y: 0.0, w: 40.0, h: 40.0, p0: 4.0, p1: 8.0, rgba: 0x00000080 },
+    );
+    append_display_cmd_le(
+        packed,
+        raven::DisplayCmd { kind: raven::CMD_SHADOW, x: 0.0, y: 0.0, w: inf_f, h: 40.0, p0: 4.0, p1: 8.0, rgba: 0x00000080 },
+    );
+    append_display_cmd_le(
+        packed,
+        raven::DisplayCmd { kind: raven::CMD_SHADOW, x: 0.0, y: 0.0, w: -10.0, h: 40.0, p0: 4.0, p1: 8.0, rgba: 0x00000080 },
+    );
+    for idx in 80 {
+        let sz: f32 = 24.0 + idx;
+        append_display_cmd_le(
+            packed,
+            raven::DisplayCmd {
+                kind: raven::CMD_SHADOW,
+                x:    8.0,
+                y:    8.0,
+                w:    sz,
+                h:    sz * 0.5,
+                p0:   4.0,
+                p1:   10.0 + (idx % 5),
+                rgba: 0x00000055,
+            },
+        );
+    }
+    t.assert_true(
+        raven::submit_display_list_bytes(win, packed[..], "") == raven::GfxError.Ok,
+        "submit_display_list_bytes with 87 shadow commands ok",
+    );
+    t.assert_true(raven::gfx_draw_frame(), "shadow cache frame 1 ok (saturates 64-slot cache)");
+    t.assert_true(raven::gfx_draw_frame(), "shadow cache frame 2 ok (cache reuse)");
+    t.assert_true(raven::gfx_draw_frame(), "shadow cache frame 3 ok (deferred retire flush)");
+}
+
 fn main() {
     var runner = lit::new_runner("goose-raven Standalone Bridge Suite", lit::Verbosity.Verbose);
     lit::run_case(runner, "1. DisplayList Primitives & Clear", test_display_list_primitives);
@@ -424,6 +565,7 @@ fn main() {
     lit::run_case(runner, "3. TextMetrics Fallback & RGBA Bounds", test_text_metrics_fallback_and_rgba_bounds);
     lit::run_case(runner, "4. Uninitialized & Missing-Library Safety", test_uninit_and_missing_library_safety);
     lit::run_case(runner, "5. Headless Null-Backend Batch & Events", test_headless_null_backend_batch_and_events);
+    lit::run_case(runner, "6. Raw Batch Submit & Blurred Shadow Cache", test_raw_submit_and_blurred_shadows);
     let ok = lit::finish(runner);
     assert(ok);
 }

@@ -25,13 +25,15 @@ C API (1,206 functions, 81 enums, 13 POD structs) with a safe 48-byte
   `poll_error`), and canvas window events (`poll_event` + deterministic input
   injection).
 - Optional 2D canvas renderer (`display_list.goose`, `shell.goose`): 48-byte
-  zero-padding `DisplayCmd` batches, fail-closed `RavenLimits`, rounded-clip
-  mask caching, framebuffer RGBA capture, and headless `GfxBackend.Null`.
+  zero-padding `DisplayCmd` batches (`submit_display_list`, `submit_display_cmds`,
+  and packed 48-byte slice `submit_display_list_bytes`), fail-closed `RavenLimits`,
+  rounded-clip mask caching, Gaussian blurred `CMD_SHADOW` texture caching,
+  framebuffer RGBA capture, and headless `GfxBackend.Null`.
 
 ## Quick start
 
 ```goose
-import raven from "github.com/Lemon4ksan/goose-raven@v0.1.0";
+import raven from "github.com/Lemon4ksan/goose-raven@v0.2.0";
 
 fn main() {
     let cfg = raven::GfxConfig {

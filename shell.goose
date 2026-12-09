@@ -137,6 +137,13 @@ extern fn native_raven_submit_display_list(
     max_cmds:       u32,
     max_text_bytes: u32,
 ) -> i32 = "goose_raven_submit_display_list";
+extern fn native_raven_submit_display_list_bytes(
+    handle:         u32,
+    cmd_bytes:      const u8[:],
+    text_buf:       const u8[:],
+    max_cmds:       u32,
+    max_text_bytes: u32,
+) -> i32 = "goose_raven_submit_display_list_bytes";
 extern fn native_raven_capture_begin(handle: u32, out_w: i32&, out_h: i32&) -> i32 = "goose_raven_capture_begin";
 extern fn native_raven_capture_finish(dst: u8[:]) -> i32 = "goose_raven_capture_finish";
 extern fn native_raven_capture_discard() = "goose_raven_capture_discard";
@@ -332,6 +339,38 @@ fn submit_display_list(win: GfxWindow, dl: const DisplayList&) -> GfxError {
         dl.text_buf[..],
         dl.limits.max_display_cmds,
         dl.limits.max_display_text_bytes,
+    );
+    return gfx_error_from_code(code);
+}
+
+fn submit_display_cmds(
+    win:      GfxWindow,
+    cmds:     const DisplayCmd[:],
+    text_buf: const u8[:],
+    limits:   RavenLimits = RavenLimits { .. },
+) -> GfxError {
+    let code = native_raven_submit_display_list(
+        win.handle,
+        cmds,
+        text_buf,
+        limits.max_display_cmds,
+        limits.max_display_text_bytes,
+    );
+    return gfx_error_from_code(code);
+}
+
+fn submit_display_list_bytes(
+    win:       GfxWindow,
+    cmd_bytes: const u8[:],
+    text_buf:  const u8[:],
+    limits:    RavenLimits = RavenLimits { .. },
+) -> GfxError {
+    let code = native_raven_submit_display_list_bytes(
+        win.handle,
+        cmd_bytes,
+        text_buf,
+        limits.max_display_cmds,
+        limits.max_display_text_bytes,
     );
     return gfx_error_from_code(code);
 }
