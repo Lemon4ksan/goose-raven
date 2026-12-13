@@ -28,12 +28,15 @@ C API (1,206 functions, 81 enums, 13 POD structs) with a safe 48-byte
   zero-padding `DisplayCmd` batches (`submit_display_list`, `submit_display_cmds`,
   and packed 48-byte slice `submit_display_list_bytes`), fail-closed `RavenLimits`,
   rounded-clip mask caching, Gaussian blurred `CMD_SHADOW` texture caching,
+  `DL_FLAG_RADII4` 4-corner radii, linear/radial `CMD_GRADIENT`, `CMD_INSET_SHADOW`,
+  2D `CMD_PUSH_TRANSFORM`, bounded offscreen `CMD_PUSH_LAYER` opacity/blur,
+  `CMD_IMAGE_SUBRECT` with Vulkan SPIR-V UV shader, `window_scale`,
   framebuffer RGBA capture, and headless `GfxBackend.Null`.
 
 ## Quick start
 
 ```goose
-import raven from "github.com/Lemon4ksan/goose-raven@v0.2.0";
+import raven from "github.com/Lemon4ksan/goose-raven@v0.3.0";
 
 fn main() {
     let cfg = raven::GfxConfig {
@@ -71,8 +74,9 @@ fn main() {
 - `shell.goose`: canvas windows, `DisplayList` submission, RGBA capture,
   clipboard, cursor, Sans-IO event/action/timer/error queues, and test input
   injection.
-- `shim/raven_bridge.c` / `shim/raven_raw_gen.c`: C11 dynamic loader, canvas
-  bridge, and generated raw API trampoline.
+- `shim/raven_bridge.c` / `shim/raven_raw_gen.c` / `shim/raven_compositor.h` / `shim/raven_shaders_spv.h`:
+  C11 dynamic loader, canvas bridge, compositor primitives, Vulkan SPIR-V shaders,
+  and generated raw API trampoline.
 - `tools/fetch_raven.py`: SHA-256 verified Raven v0.3.0 fetcher and
   `--verify-abi` checker.
 - `tools/cparse.py` / `tools/gen_bindings.py`: Raven header parser and Goose
