@@ -830,6 +830,25 @@ fn push_malformed_v030_cmds(dl: raven::DisplayList&, tex: u32) {
     let _ = raven::dl_pop_layer(dl);
     let _ = raven::dl_pop_layer(dl);
 
+    // Malformed v0.4.0 commands: conflicting RADII4|RADII8, truncated RADII8, extreme backdrop dims.
+    dl.cmds.push(raven::DisplayCmd {
+        kind: raven::CMD_RECT, flags: raven::DL_FLAG_RADII4 | raven::DL_FLAG_RADII8,
+        w:    40.0, h: 40.0, rgba: 0xFF0000FF, text_start: 0, text_len: 32,
+    });
+    dl.cmds.push(raven::DisplayCmd {
+        kind: raven::CMD_RECT, flags: raven::DL_FLAG_RADII8,
+        w:    40.0, h: 40.0, rgba: 0xFF0000FF, text_start: 0, text_len: 16,
+    });
+    dl.cmds.push(raven::DisplayCmd {
+        kind: raven::CMD_PUSH_LAYER, flags: (raven::LAYER_MODE_BACKDROP << 8),
+        x:    0.0, y: 0.0, w: 1.0e38, h: 1.0e38, p0: 1.0, p1: 8.0, rgba: 0xFFFFFF40,
+    });
+    dl.cmds.push(raven::DisplayCmd {
+        kind: raven::CMD_SHADOW, flags: raven::DL_FLAG_SHADOW_CUTOUT,
+        w:    40.0, h: 40.0, p1: 0.0, rgba: 0xFF0000FF, text_start: 0, text_len: 8,
+    });
+    dl.cmds.push(raven::DisplayCmd { kind: raven::CMD_POP_LAYER });
+
     dl.cmds.push(raven::DisplayCmd { kind: raven::CMD_POP_TRANSFORM });
     dl.cmds.push(raven::DisplayCmd { kind: raven::CMD_POP_TRANSFORM });
     dl.cmds.push(raven::DisplayCmd { kind: raven::CMD_POP_LAYER });
@@ -1065,6 +1084,309 @@ fn test_v030_vulkan_pixel_verification(t: lit::T&) {
     raven::texture_destroy(svg_tex);
 }
 
+fn test_v040_elliptical_and_filter_builders(t: lit::T&) {
+    var dl = raven::DisplayList { .. };
+    raven::init_display_list(dl);
+    let nan_f = binary::f32_of_bits(0x7FC00000);
+
+    // Elliptical 50% on 240x120 emits DL_FLAG_RADII8 + 32B sideband.
+    let ell = raven::EllipticalRadii {
+        tl_x: 120.0, tl_y: 60.0, tr_x: 120.0, tr_y: 60.0,
+        br_x: 120.0, br_y: 60.0, bl_x: 120.0, bl_y: 60.0,
+    };
+    let idx_r = dl.cmds.len;
+    t.assert_true(
+        raven::dl_push_rect_radii8(dl, 0.0, 0.0, 240.0, 120.0, ell, 0xFF0000FF) == raven::GfxError.Ok,
+        "elliptical rect push ok",
+    );
+    t.assert_true((dl.cmds[idx_r].flags & raven::DL_FLAG_RADII8) != 0, "elliptical rect sets DL_FLAG_RADII8");
+    t.assert_eq(dl.cmds[idx_r].text_len, 32, "elliptical rect writes 32B sideband");
+
+    // Circular EllipticalRadii downgrades to uniform/RADII4 fast path.
+    let circ = raven::EllipticalRadii {
+        tl_x: 12.0, tl_y: 12.0, tr_x: 12.0, tr_y: 12.0,
+        br_x: 12.0, br_y: 12.0, bl_x: 12.0, bl_y: 12.0,
+    };
+    let idx_c = dl.cmds.len;
+    t.assert_true(
+        raven::dl_push_rect_radii8(dl, 0.0, 0.0, 80.0, 80.0, circ, 0x00FF00FF) == raven::GfxError.Ok,
+        "circular radii8 push ok",
+    );
+    t.assert_eq(dl.cmds[idx_c].flags & raven::DL_FLAG_RADII8, 0, "circular radii8 downgrades to uniform");
+    t.assert_eq(dl.cmds[idx_c].text_len, 0, "circular uniform uses 0 sideband");
+
+    // CSS §5.5 clamping scales oversized elliptical axes proportionally.
+    let big_ell = raven::EllipticalRadii { tl_x: 200.0, tl_y: 100.0, tr_x: 200.0, tr_y: 100.0, .. };
+    let clamped, _ = raven::dl_clamp_radii8(big_ell, 200.0, 100.0);
+    t.assert_true(clamped.tl_x > 99.0 && clamped.tl_x < 101.0, "clamped tl_x == 100");
+    t.assert_true(clamped.tl_y > 49.0 && clamped.tl_y < 51.0, "clamped tl_y == 50");
+
+    // Zero on either axis makes corner square.
+    let zero_y = raven::EllipticalRadii { tl_x: 20.0, tl_y: 0.0, .. };
+    let cz, _ = raven::dl_clamp_radii8(zero_y, 100.0, 100.0);
+    t.assert_true(cz.tl_x == 0.0 && cz.tl_y == 0.0, "zero ry zeroes rx");
+
+    // Outline, shadow, inset shadow, gradient, glass, clip with elliptical radii.
+    let stops: raven::GradientStop[2] = [
+        raven::GradientStop { pos: 0.0, rgba: 0xFF0000FF },
+        raven::GradientStop { pos: 1.0, rgba: 0x0000FFFF },
+    ];
+    t.assert_true(
+        raven::dl_push_rect_outline_radii8(dl, 0.0, 0.0, 120.0, 60.0, ell, 2.0, 0xFFFFFFFF) == raven::GfxError.Ok,
+        "elliptical outline ok",
+    );
+    t.assert_true(
+        raven::dl_push_shadow_radii8(dl, 0.0, 0.0, 120.0, 60.0, ell, 6.0, 0x00000080) == raven::GfxError.Ok,
+        "elliptical shadow ok",
+    );
+    let idx_cut = dl.cmds.len;
+    let r4_zero = raven::dl_radii8_from_radii4(raven::CornerRadii { .. });
+    t.assert_true(
+        raven::dl_push_shadow_cutout(
+            dl, 0.0, 2.0, 80.0, 20.0, r4_zero, 0.0, 0xFF0000FF,
+            0.0, 0.0, 80.0, 20.0, r4_zero,
+        ) == raven::GfxError.Ok,
+        "element-box shadow cutout ok",
+    );
+    t.assert_true(
+        (dl.cmds[idx_cut].flags & raven::DL_FLAG_SHADOW_CUTOUT) != 0 && dl.cmds[idx_cut].text_len == 48,
+        "shadow cutout encodes 48B element box + radii",
+    );
+    t.assert_true(
+        raven::dl_push_inset_shadow_radii8(dl, 0.0, 0.0, 120.0, 60.0, ell, 0.0, 4.0, 4.0, 0.0, 0x00000080)
+            == raven::GfxError.Ok,
+        "elliptical inset shadow ok",
+    );
+    t.assert_true(
+        raven::dl_push_gradient_radii8(
+            dl, 0.0, 0.0, 120.0, 60.0, raven::GradientKind.Linear, 90.0, ell, stops[..],
+        ) == raven::GfxError.Ok,
+        "elliptical gradient ok",
+    );
+    t.assert_true(
+        raven::dl_push_glass_radii8(dl, 0.0, 0.0, 120.0, 60.0, ell, 0xFFFFFF40) == raven::GfxError.Ok,
+        "elliptical glass ok",
+    );
+    t.assert_true(
+        raven::dl_push_rounded_clip_radii8(dl, 0.0, 0.0, 120.0, 60.0, ell) == raven::GfxError.Ok,
+        "elliptical clip ok",
+    );
+    t.assert_true(raven::dl_pop_clip(dl) == raven::GfxError.Ok, "pop elliptical clip ok");
+
+    // Color matrix & filter chain builders validation.
+    let short_mat: f32[4] = [1.0, 0.0, 0.0, 0.0];
+    t.assert_true(
+        raven::dl_push_layer_color_matrix(dl, 0.0, 0.0, 40.0, 40.0, short_mat[..]) == raven::GfxError.InvalidArg,
+        "short color matrix rejected",
+    );
+    let id_mat: f32[20] = [
+        1.0, 0.0, 0.0, 0.0, 0.0,
+        0.0, 1.0, 0.0, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 0.0, 1.0, 0.0,
+    ];
+    let idx_cm = dl.cmds.len;
+    t.assert_true(
+        raven::dl_push_layer_color_matrix(dl, 0.0, 0.0, 40.0, 40.0, id_mat[..], 1.0) == raven::GfxError.Ok,
+        "color matrix layer ok",
+    );
+    t.assert_eq(dl.cmds[idx_cm].text_len, 80, "color matrix writes 80B sideband");
+    t.assert_true(raven::dl_pop_layer(dl) == raven::GfxError.Ok, "pop color matrix ok");
+
+    let bad_ops: raven::FilterOp[1] = [raven::FilterOp { kind: 99, p0: 1.0, .. }];
+    t.assert_true(
+        raven::dl_push_layer_filter_chain(dl, 0.0, 0.0, 40.0, 40.0, bad_ops[..]) == raven::GfxError.InvalidArg,
+        "invalid filter op kind rejected",
+    );
+    let nan_ops: raven::FilterOp[1] = [raven::FilterOp { kind: raven::FILTER_OP_BLUR, p0: nan_f, .. }];
+    t.assert_true(
+        raven::dl_push_layer_filter_chain(dl, 0.0, 0.0, 40.0, 40.0, nan_ops[..]) == raven::GfxError.InvalidArg,
+        "NaN filter op rejected",
+    );
+    let good_ops: raven::FilterOp[2] = [
+        raven::FilterOp { kind: raven::FILTER_OP_BLUR, p0: 4.0, .. },
+        raven::FilterOp { kind: raven::FILTER_OP_HUE_ROTATE, p0: 120.0, .. },
+    ];
+    let idx_fc = dl.cmds.len;
+    t.assert_true(
+        raven::dl_push_layer_filter_chain(dl, 0.0, 0.0, 40.0, 40.0, good_ops[..], 1.0) == raven::GfxError.Ok,
+        "filter chain layer ok",
+    );
+    t.assert_eq(dl.cmds[idx_fc].text_len, 36, "2-op filter chain writes 36B sideband");
+    t.assert_true(raven::dl_pop_layer(dl) == raven::GfxError.Ok, "pop filter chain ok");
+
+    let idx_bd = dl.cmds.len;
+    t.assert_true(
+        raven::dl_push_layer_backdrop(dl, 0.0, 0.0, 120.0, 60.0, 6.0, 0xFFFFFF20, ell, good_ops[..])
+            == raven::GfxError.Ok,
+        "backdrop layer with elliptical radii and ops ok",
+    );
+    t.assert_eq(dl.cmds[idx_bd].text_len, 68, "backdrop writes 32B radii8 + 36B ops");
+    t.assert_true(raven::dl_pop_layer(dl) == raven::GfxError.Ok, "pop backdrop ok");
+}
+
+fn test_v040_vulkan_pixel_verification(t: lit::T&) {
+    let cfg = raven::GfxConfig {
+        backend:               raven::GfxBackend.Vulkan,
+        headless:              false,
+        disable_vsync:         true,
+        disable_render_thread: true,
+        ui_scale:              1.0,
+    };
+    let ierr = raven::gfx_init(cfg);
+    if ierr != raven::GfxError.Ok {
+        lit::skip(t, "Vulkan backend unavailable; v0.4.0 GPU pixel verification skipped");
+        return;
+    }
+    defer raven::gfx_shutdown();
+
+    var win, werr = raven::create_canvas_window_ex("v0.4.0 GPU", 320, 320, raven::WIN_FLAG_HIDDEN);
+    if werr != raven::GfxError.Ok {
+        lit::skip(t, "Hidden Vulkan window unavailable; v0.4.0 pixel verification skipped");
+        return;
+    }
+    raven::set_window_clear_color(win, 0x000000FF);
+
+    // 4x4 white+alpha atlas: left 2 cols transparent, right 2 cols opaque white.
+    var glyph_px: u8[64] = [0; 64];
+    for gy in 4 {
+        for gx in 2..4 {
+            let off = (gy * 4 + gx) * 4;
+            glyph_px[off] = 255;
+            glyph_px[off + 1] = 255;
+            glyph_px[off + 2] = 255;
+            glyph_px[off + 3] = 255;
+        }
+    }
+    let glyph_tex = raven::texture_create_rgba(glyph_px[..], 4, 4);
+
+    var dl = raven::DisplayList { .. };
+    raven::init_display_list(dl);
+
+    // 1. Elliptical 50% rect (240x120 at (10,10), rx=120, ry=60) in pure red.
+    let ell = raven::EllipticalRadii {
+        tl_x: 120.0, tl_y: 60.0, tr_x: 120.0, tr_y: 60.0,
+        br_x: 120.0, br_y: 60.0, bl_x: 120.0, bl_y: 60.0,
+    };
+    let _ = raven::dl_push_rect_radii8(dl, 10.0, 10.0, 240.0, 120.0, ell, 0xFF0000FF);
+
+    // 2a. Filter chain (blur=4 + grayscale=1) on red 40x40 rect at (20,160).
+    let ops_bg: raven::FilterOp[2] = [
+        raven::FilterOp { kind: raven::FILTER_OP_BLUR, p0: 4.0, .. },
+        raven::FilterOp { kind: raven::FILTER_OP_GRAYSCALE, p0: 1.0, .. },
+    ];
+    let _ = raven::dl_push_layer_filter_chain(dl, 20.0, 160.0, 40.0, 40.0, ops_bg[..]);
+    let _ = raven::dl_push_rect(dl, 20.0, 160.0, 40.0, 40.0, 0.0, 0xFF0000FF);
+    let _ = raven::dl_pop_layer(dl);
+
+    // 2b. Filter chain (hue-rotate=120deg + opacity=0.5) on red 40x40 rect at (90,160).
+    let ops_ho: raven::FilterOp[2] = [
+        raven::FilterOp { kind: raven::FILTER_OP_HUE_ROTATE, p0: 120.0, .. },
+        raven::FilterOp { kind: raven::FILTER_OP_OPACITY, p0: 0.5, .. },
+    ];
+    let _ = raven::dl_push_layer_filter_chain(dl, 90.0, 160.0, 40.0, 40.0, ops_ho[..]);
+    let _ = raven::dl_push_rect(dl, 90.0, 160.0, 40.0, 40.0, 0.0, 0xFF0000FF);
+    let _ = raven::dl_pop_layer(dl);
+
+    // 3. Backdrop layer with elliptical radii + blur=6 + grayscale=1 over red/blue split at (160,150)-(260,210).
+    let _ = raven::dl_push_rect(dl, 160.0, 150.0, 50.0, 60.0, 0.0, 0xFF0000FF);
+    let _ = raven::dl_push_rect(dl, 210.0, 150.0, 50.0, 60.0, 0.0, 0x0000FFFF);
+    let bd_ell = raven::EllipticalRadii {
+        tl_x: 40.0, tl_y: 25.0, tr_x: 40.0, tr_y: 25.0,
+        br_x: 40.0, br_y: 25.0, bl_x: 40.0, bl_y: 25.0,
+    };
+    let ops_gray: raven::FilterOp[1] = [
+        raven::FilterOp { kind: raven::FILTER_OP_GRAYSCALE, p0: 1.0, .. },
+    ];
+    let _ = raven::dl_push_layer_backdrop(
+        dl, 170.0, 155.0, 80.0, 50.0, 6.0, 0xFFFFFF00, bd_ell, ops_gray[..],
+    );
+    let _ = raven::dl_pop_layer(dl);
+
+    // 4a. Axis-aligned tinted CMD_IMAGE_SUBRECT (green tint) at (10,240,40,40).
+    let _ = raven::dl_push_image_subrect(
+        dl, glyph_tex, 10.0, 240.0, 40.0, 40.0,
+        raven::UvRect { u0: 0.5, v0: 0.0, u1: 1.0, v1: 1.0 }, 0x00FF00FF,
+    );
+
+    // 4b. 45-degree rotated tinted CMD_IMAGE_SUBRECT (cyan tint) centered at (110,260).
+    // Local bar (-20,-6)-(20,6) rotated +45deg about (110,260).
+    let s45: f32 = 0.70710678;
+    let _ = raven::dl_push_transform(
+        dl, raven::Transform2D { a: s45, b: s45, c: -s45, d: s45, tx: 110.0, ty: 260.0 },
+    );
+    let _ = raven::dl_push_image_subrect(
+        dl, glyph_tex, -20.0, -6.0, 40.0, 12.0,
+        raven::UvRect { u0: 0.5, v0: 0.0, u1: 1.0, v1: 1.0 }, 0x00FFFFFF,
+    );
+    let _ = raven::dl_pop_transform(dl);
+
+    // 5. Transparent element (170,240,80,30) with zero-blur hairline `box-shadow: 0 2px 0 0 #ff0000`:
+    // shadow rect shifted +2px down to (170,242,80,30), element cutout at (170,240,80,30).
+    let zero_r8 = raven::EllipticalRadii { .. };
+    let _ = raven::dl_push_shadow_cutout(
+        dl, 170.0, 242.0, 80.0, 30.0, zero_r8, 0.0, 0xFF0000FF,
+        170.0, 240.0, 80.0, 30.0, zero_r8,
+    );
+
+    t.assert_true(raven::submit_display_list(win, dl) == raven::GfxError.Ok, "v0.4.0 GPU submit ok");
+    t.assert_true(raven::gfx_draw_frame(), "v0.4.0 GPU draw_frame ok");
+
+    var cap: u8[>..] = [];
+    let cw, ch, cok = raven::capture_window_rgba(win, cap);
+    if !cok || cw < 270 || ch < 290 {
+        lit::skip(t, "Vulkan capture unavailable");
+        return;
+    }
+
+    // Check 1: elliptical 240x120 rect — (72,14) is outside ellipse (distinguishes from r=60 pill!), (130,14) inside.
+    let e_out, _, _, _ = px_at(cap[..], cw, 72, 14);
+    let e_in, _, _, _ = px_at(cap[..], cw, 130, 14);
+    t.assert_true(e_out < 16, "elliptical 50% rect excludes (72,14) outside ellipse");
+    t.assert_true(e_in > 220, "elliptical 50% rect fills (130,14) inside ellipse");
+
+    // Check 2a: blur + grayscale filter chain — gray center + blurred halo outside original left edge (18,180).
+    let fg_r, fg_g, fg_b, _ = px_at(cap[..], cw, 40, 180);
+    let fg_dr = if fg_r > fg_g { fg_r - fg_g } else { fg_g - fg_r };
+    let fg_db = if fg_g > fg_b { fg_g - fg_b } else { fg_b - fg_g };
+    t.assert_true(fg_r > 30 && fg_r < 90 && fg_dr < 8 && fg_db < 8, "filter chain grayscale converts red to luma");
+    let halo_r, _, _, _ = px_at(cap[..], cw, 18, 180);
+    t.assert_true(halo_r > 6, "filter chain blur pads outside original box edge");
+
+    // Check 2b: hue-rotate(120deg) + opacity(0.5) turns red into half-alpha green.
+    let hr_r, hr_g, hr_b, _ = px_at(cap[..], cw, 110, 180);
+    t.assert_true(hr_g > hr_r + 35 && hr_g > hr_b + 35 && hr_g > 45 && hr_g < 165, "hue-rotate + opacity shifts red to 50% green");
+
+    // Check 3: elliptical backdrop filter — corner (172,157) stays red, center seam (210,180) is grayscaled & blurred.
+    let bc_r, bc_g, bc_b, _ = px_at(cap[..], cw, 172, 157);
+    t.assert_true(bc_r > 200 && bc_g < 20 && bc_b < 20, "backdrop honors elliptical corner clip");
+    let bm_r, bm_g, bm_b, _ = px_at(cap[..], cw, 210, 180);
+    let bm_dr = if bm_r > bm_g { bm_r - bm_g } else { bm_g - bm_r };
+    let bm_db = if bm_g > bm_b { bm_g - bm_b } else { bm_b - bm_g };
+    t.assert_true(bm_r > 15 && bm_dr < 10 && bm_db < 10, "backdrop applies blur + grayscale chain");
+
+    // Check 4a: axis-aligned tinted CMD_IMAGE_SUBRECT -> pure green.
+    let tg_r, tg_g, tg_b, _ = px_at(cap[..], cw, 30, 260);
+    t.assert_true(tg_g > 220 && tg_r < 16 && tg_b < 16, "axis-aligned CMD_IMAGE_SUBRECT honors tint_rgba");
+
+    // Check 4b: 45-deg rotated tinted CMD_IMAGE_SUBRECT -> cyan on diagonal, black on horizontal unrotated wing.
+    let rc_r, rc_g, rc_b, _ = px_at(cap[..], cw, 110, 260);
+    let rd_r, rd_g, rd_b, _ = px_at(cap[..], cw, 118, 268);
+    let _, ro_g, ro_b, _ = px_at(cap[..], cw, 126, 260);
+    t.assert_true(rc_r < 20 && rc_g > 200 && rc_b > 200, "rotated CMD_IMAGE_SUBRECT center is tinted cyan");
+    t.assert_true(rd_r < 20 && rd_g > 180 && rd_b > 180, "rotated CMD_IMAGE_SUBRECT renders along 45deg diagonal");
+    t.assert_true(ro_g < 16 && ro_b < 16, "rotated CMD_IMAGE_SUBRECT clears unrotated horizontal wing");
+
+    // Check 5: transparent box with `box-shadow: 0 2px 0 0 #ff0000` -> interior (210,255) stays black,
+    // 2px bottom hairline (210,271) is red.
+    let sc_in_r, _, _, _ = px_at(cap[..], cw, 210, 255);
+    let sc_bot_r, sc_bot_g, sc_bot_b, _ = px_at(cap[..], cw, 210, 271);
+    t.assert_true(sc_in_r < 16, "shadow cutout keeps transparent element interior clear");
+    t.assert_true(sc_bot_r > 200 && sc_bot_g < 20 && sc_bot_b < 20, "shadow cutout renders 2px bottom hairline red");
+
+    raven::texture_destroy(glyph_tex);
+}
+
 fn main() {
     var runner = lit::new_runner("goose-raven Standalone Bridge Suite", lit::Verbosity.Verbose);
     lit::run_case(runner, "1. DisplayList Primitives & Clear", test_display_list_primitives);
@@ -1077,6 +1399,8 @@ fn main() {
     lit::run_case(runner, "8. v0.3.0 Transform & Layer Limits", test_v030_transform_and_layer_limits);
     lit::run_case(runner, "9. v0.3.0 Null Runtime & Hardening", test_v030_compositor_null_runtime_and_hardening);
     lit::run_case(runner, "10. v0.3.0 Vulkan Pixel Verification", test_v030_vulkan_pixel_verification);
+    lit::run_case(runner, "11. v0.4.0 Elliptical & Filter Builders", test_v040_elliptical_and_filter_builders);
+    lit::run_case(runner, "12. v0.4.0 Vulkan Pixel Verification", test_v040_vulkan_pixel_verification);
     let ok = lit::finish(runner);
     assert(ok);
 }

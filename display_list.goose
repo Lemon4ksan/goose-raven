@@ -33,6 +33,7 @@ const DL_FLAG_GRAD_RADIAL:      u32 = 4;
 const DL_FLAG_GRAD_REPEATING:   u32 = 8;
 const DL_FLAG_GRAD_RADIAL_GEOM: u32 = 16;
 const DL_FLAG_SHADOW_CUTOUT:    u32 = 4;
+const DL_FLAG_RADII8:           u32 = 32;
 const DL_FLAG_LAYER_MODE_MASK:  u32 = 0xFF00;
 
 const LAYER_MODE_OPACITY:      u32 = 0;
@@ -40,6 +41,17 @@ const LAYER_MODE_BLUR:         u32 = 1;
 const LAYER_MODE_COLOR_MATRIX: u32 = 2;
 const LAYER_MODE_BACKDROP:     u32 = 3;
 const LAYER_MODE_FILTER_CHAIN: u32 = 4;
+
+const FILTER_OP_BLUR:       u32 = 1;
+const FILTER_OP_GRAYSCALE:  u32 = 2;
+const FILTER_OP_BRIGHTNESS: u32 = 3;
+const FILTER_OP_CONTRAST:   u32 = 4;
+const FILTER_OP_INVERT:     u32 = 5;
+const FILTER_OP_SEPIA:      u32 = 6;
+const FILTER_OP_SATURATE:   u32 = 7;
+const FILTER_OP_HUE_ROTATE: u32 = 8;
+const FILTER_OP_OPACITY:    u32 = 9;
+const MAX_FILTER_OPS:       i64 = 8;
 
 const MAX_DISPLAY_CLIP_DEPTH:      u32 = 64;
 const MAX_DISPLAY_TRANSFORM_DEPTH: u32 = 32;
@@ -73,6 +85,24 @@ struct CornerRadii {
     tr: f32 = 0.0,
     br: f32 = 0.0,
     bl: f32 = 0.0,
+}
+
+struct EllipticalRadii {
+    tl_x: f32 = 0.0,
+    tl_y: f32 = 0.0,
+    tr_x: f32 = 0.0,
+    tr_y: f32 = 0.0,
+    br_x: f32 = 0.0,
+    br_y: f32 = 0.0,
+    bl_x: f32 = 0.0,
+    bl_y: f32 = 0.0,
+}
+
+struct FilterOp {
+    kind: u32 = 0,
+    p0:   f32 = 0.0,
+    p1:   f32 = 0.0,
+    p2:   f32 = 0.0,
 }
 
 struct GradientStop {
@@ -263,6 +293,110 @@ fn dl_append_radii4(buf: u8[>..]&, r: CornerRadii) {
     binary::write_f32le(buf, r.tr);
     binary::write_f32le(buf, r.br);
     binary::write_f32le(buf, r.bl);
+}
+
+fn dl_radii8_from_radii4(r: CornerRadii) -> EllipticalRadii {
+    return EllipticalRadii {
+        tl_x: r.tl, tl_y: r.tl, tr_x: r.tr, tr_y: r.tr,
+        br_x: r.br, br_y: r.br, bl_x: r.bl, bl_y: r.bl,
+    };
+}
+
+fn dl_radii8_to_radii4(r: EllipticalRadii) -> CornerRadii {
+    return CornerRadii { tl: r.tl_x, tr: r.tr_x, br: r.br_x, bl: r.bl_x };
+}
+
+fn dl_radii8_is_circular(r: EllipticalRadii) -> bool {
+    return dl_fabs_f32(r.tl_x - r.tl_y) <= 0.01
+        && dl_fabs_f32(r.tr_x - r.tr_y) <= 0.01
+        && dl_fabs_f32(r.br_x - r.br_y) <= 0.01
+        && dl_fabs_f32(r.bl_x - r.bl_y) <= 0.01;
+}
+
+fn dl_clamp_corner_pair(rx_in: f32, ry_in: f32) -> f32, f32 {
+    let rx = if dl_is_finite_f32(rx_in) && rx_in > 0.0 { rx_in } else { 0.0 };
+    let ry = if dl_is_finite_f32(ry_in) && ry_in > 0.0 { ry_in } else { 0.0 };
+    if rx <= 0.0 || ry <= 0.0 { return 0.0, 0.0; }
+    return rx, ry;
+}
+
+fn dl_clamp_radii8(r: EllipticalRadii, w: f32, h: f32) -> EllipticalRadii, f32 {
+    guard dl_is_finite_f32(w) && dl_is_finite_f32(h) && w > 0.0 && h > 0.0 else {
+        return EllipticalRadii { .. }, 0.0;
+    }
+    var tl_x, tl_y = dl_clamp_corner_pair(r.tl_x, r.tl_y);
+    var tr_x, tr_y = dl_clamp_corner_pair(r.tr_x, r.tr_y);
+    var br_x, br_y = dl_clamp_corner_pair(r.br_x, r.br_y);
+    var bl_x, bl_y = dl_clamp_corner_pair(r.bl_x, r.bl_y);
+    var f: f32 = 1.0;
+    if tl_x + tr_x > w { f = dl_min_f32(f, w / (tl_x + tr_x)); }
+    if bl_x + br_x > w { f = dl_min_f32(f, w / (bl_x + br_x)); }
+    if tl_y + bl_y > h { f = dl_min_f32(f, h / (tl_y + bl_y)); }
+    if tr_y + br_y > h { f = dl_min_f32(f, h / (tr_y + br_y)); }
+    if f < 1.0 {
+        tl_x *= f; tl_y *= f; tr_x *= f; tr_y *= f;
+        br_x *= f; br_y *= f; bl_x *= f; bl_y *= f;
+    }
+    let m0 = dl_max_f32(dl_max_f32(tl_x, tl_y), dl_max_f32(tr_x, tr_y));
+    let m1 = dl_max_f32(dl_max_f32(br_x, br_y), dl_max_f32(bl_x, bl_y));
+    let out = EllipticalRadii {
+        tl_x: tl_x, tl_y: tl_y, tr_x: tr_x, tr_y: tr_y,
+        br_x: br_x, br_y: br_y, bl_x: bl_x, bl_y: bl_y,
+    };
+    return out, dl_max_f32(m0, m1);
+}
+
+fn dl_append_radii8(buf: u8[>..]&, r: EllipticalRadii) {
+    binary::write_f32le(buf, r.tl_x);
+    binary::write_f32le(buf, r.tl_y);
+    binary::write_f32le(buf, r.tr_x);
+    binary::write_f32le(buf, r.tr_y);
+    binary::write_f32le(buf, r.br_x);
+    binary::write_f32le(buf, r.br_y);
+    binary::write_f32le(buf, r.bl_x);
+    binary::write_f32le(buf, r.bl_y);
+}
+
+fn dl_filter_ops_valid(ops: const FilterOp[:]) -> bool {
+    guard ops.len >= 0 && ops.len <= MAX_FILTER_OPS else { return false; }
+    for i in 0..ops.len {
+        let op = ops[i];
+        guard op.kind >= FILTER_OP_BLUR && op.kind <= FILTER_OP_OPACITY
+            && dl_is_finite_f32(op.p0) && dl_is_finite_f32(op.p1) && dl_is_finite_f32(op.p2)
+        else {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn dl_append_filter_ops(buf: u8[>..]&, ops: const FilterOp[:]) {
+    buf.push(ops.len as! u8);
+    buf.push(0);
+    buf.push(0);
+    buf.push(0);
+    for i in 0..ops.len {
+        let op = ops[i];
+        binary::write_u32le(buf, op.kind);
+        binary::write_f32le(buf, op.p0);
+        binary::write_f32le(buf, op.p1);
+        binary::write_f32le(buf, op.p2);
+    }
+}
+
+fn dl_layer_radii_meta(r: EllipticalRadii, w: f32, h: f32) -> EllipticalRadii, u32, i64 {
+    let cr, mr = dl_clamp_radii8(r, w, h);
+    if mr <= 0.0 { return cr, 0, 0; }
+    if dl_radii8_is_circular(cr) { return cr, DL_FLAG_RADII4, 16; }
+    return cr, DL_FLAG_RADII8, 32;
+}
+
+fn dl_append_layer_radii(buf: u8[>..]&, cr: EllipticalRadii, rflag: u32) {
+    if rflag == DL_FLAG_RADII4 {
+        dl_append_radii4(buf, dl_radii8_to_radii4(cr));
+    } else if rflag == DL_FLAG_RADII8 {
+        dl_append_radii8(buf, cr);
+    }
 }
 
 fn dl_scale_rgba_alpha(rgba: u32, opacity: f32) -> u32 {
@@ -985,6 +1119,507 @@ fn dl_push_image_subrect(
         text_start:  start,
         text_len:    16,
     });
+    return GfxError.Ok;
+}
+
+fn dl_push_rect_radii8(
+    dl:    DisplayList&,
+    x:     f32,
+    y:     f32,
+    w:     f32,
+    h:     f32,
+    radii: EllipticalRadii,
+    rgba:  u32,
+) -> GfxError {
+    let cr, mr = dl_clamp_radii8(radii, w, h);
+    if dl_radii8_is_circular(cr) {
+        return dl_push_rect_radii(dl, x, y, w, h, dl_radii8_to_radii4(cr), rgba);
+    }
+    let rerr = dl_reserve_sideband(dl, 32);
+    guard rerr == GfxError.Ok else { return rerr; }
+    let start = dl.text_buf.len as! u32;
+    dl_append_radii8(dl.text_buf, cr);
+    dl.cmds.push(DisplayCmd {
+        kind:       CMD_RECT,
+        flags:      DL_FLAG_RADII8,
+        x:          x,
+        y:          y,
+        w:          w,
+        h:          h,
+        p0:         mr,
+        rgba:       rgba,
+        text_start: start,
+        text_len:   32,
+    });
+    return GfxError.Ok;
+}
+
+fn dl_push_rect_outline_radii8(
+    dl:        DisplayList&,
+    x:         f32,
+    y:         f32,
+    w:         f32,
+    h:         f32,
+    radii:     EllipticalRadii,
+    thickness: f32,
+    rgba:      u32,
+) -> GfxError {
+    let cr, mr = dl_clamp_radii8(radii, w, h);
+    if dl_radii8_is_circular(cr) {
+        return dl_push_rect_outline_radii(dl, x, y, w, h, dl_radii8_to_radii4(cr), thickness, rgba);
+    }
+    let rerr = dl_reserve_sideband(dl, 32);
+    guard rerr == GfxError.Ok else { return rerr; }
+    let start = dl.text_buf.len as! u32;
+    dl_append_radii8(dl.text_buf, cr);
+    dl.cmds.push(DisplayCmd {
+        kind:       CMD_RECT_OUTLINE,
+        flags:      DL_FLAG_RADII8,
+        x:          x,
+        y:          y,
+        w:          w,
+        h:          h,
+        p0:         mr,
+        p1:         thickness,
+        rgba:       rgba,
+        text_start: start,
+        text_len:   32,
+    });
+    return GfxError.Ok;
+}
+
+fn dl_push_shadow_radii8(
+    dl:     DisplayList&,
+    x:      f32,
+    y:      f32,
+    w:      f32,
+    h:      f32,
+    radii:  EllipticalRadii,
+    blur:   f32,
+    rgba:   u32,
+    cutout: ShadowCutout = ShadowCutout.None,
+) -> GfxError {
+    let cr, mr = dl_clamp_radii8(radii, w, h);
+    if dl_radii8_is_circular(cr) {
+        return dl_push_shadow_ex(dl, x, y, w, h, dl_radii8_to_radii4(cr), blur, rgba, cutout);
+    }
+    let cut_flag: u32 = match cutout {
+        None => 0,
+        Interior => DL_FLAG_SHADOW_CUTOUT,
+    };
+    let rerr = dl_reserve_sideband(dl, 32);
+    guard rerr == GfxError.Ok else { return rerr; }
+    let start = dl.text_buf.len as! u32;
+    dl_append_radii8(dl.text_buf, cr);
+    dl.cmds.push(DisplayCmd {
+        kind:       CMD_SHADOW,
+        flags:      cut_flag | DL_FLAG_RADII8,
+        x:          x,
+        y:          y,
+        w:          w,
+        h:          h,
+        p0:         mr,
+        p1:         blur,
+        rgba:       rgba,
+        text_start: start,
+        text_len:   32,
+    });
+    return GfxError.Ok;
+}
+
+fn dl_push_shadow_cutout(
+    dl:        DisplayList&,
+    x:         f32,
+    y:         f32,
+    w:         f32,
+    h:         f32,
+    radii:     EllipticalRadii,
+    blur:      f32,
+    rgba:      u32,
+    cut_x:     f32,
+    cut_y:     f32,
+    cut_w:     f32,
+    cut_h:     f32,
+    cut_radii: EllipticalRadii = EllipticalRadii { .. },
+) -> GfxError {
+    guard dl_is_finite_f32(x) && dl_is_finite_f32(y) && dl_is_finite_f32(w) && dl_is_finite_f32(h)
+        && dl_is_finite_f32(blur) && dl_is_finite_f32(cut_x) && dl_is_finite_f32(cut_y)
+        && dl_is_finite_f32(cut_w) && dl_is_finite_f32(cut_h) && cut_w >= 0.0 && cut_h >= 0.0
+    else {
+        return GfxError.InvalidArg;
+    }
+    let cr, mr = dl_clamp_radii8(radii, w, h);
+    let ccr, _ = dl_clamp_radii8(cut_radii, cut_w, cut_h);
+    let circ = dl_radii8_is_circular(cr);
+    let r4 = dl_radii8_to_radii4(cr);
+    let uni = circ && dl_radii_is_uniform(r4);
+    let rflag:  u32 = if uni { 0 } else if circ { DL_FLAG_RADII4 } else { DL_FLAG_RADII8 };
+    let rbytes: i64 = if uni { 0 } else if circ { 16 } else { 32 };
+    let extra = rbytes + 48;
+    let rerr = dl_reserve_sideband(dl, extra);
+    guard rerr == GfxError.Ok else { return rerr; }
+    let start = dl.text_buf.len as! u32;
+    dl_append_layer_radii(dl.text_buf, cr, rflag);
+    binary::write_f32le(dl.text_buf, cut_x);
+    binary::write_f32le(dl.text_buf, cut_y);
+    binary::write_f32le(dl.text_buf, cut_w);
+    binary::write_f32le(dl.text_buf, cut_h);
+    dl_append_radii8(dl.text_buf, ccr);
+    dl.cmds.push(DisplayCmd {
+        kind:       CMD_SHADOW,
+        flags:      DL_FLAG_SHADOW_CUTOUT | rflag,
+        x:          x,
+        y:          y,
+        w:          w,
+        h:          h,
+        p0:         if uni { r4.tl } else { mr },
+        p1:         if blur > 0.0 { blur } else { 0.0 },
+        rgba:       rgba,
+        text_start: start,
+        text_len:   extra as! u32,
+    });
+    return GfxError.Ok;
+}
+
+fn dl_push_inset_shadow_radii8(
+    dl:     DisplayList&,
+    x:      f32,
+    y:      f32,
+    w:      f32,
+    h:      f32,
+    radii:  EllipticalRadii,
+    ox:     f32,
+    oy:     f32,
+    blur:   f32,
+    spread: f32,
+    rgba:   u32,
+) -> GfxError {
+    guard dl_is_finite_f32(x) && dl_is_finite_f32(y) && dl_is_finite_f32(w) && dl_is_finite_f32(h)
+        && dl_is_finite_f32(ox) && dl_is_finite_f32(oy) && dl_is_finite_f32(blur)
+        && dl_is_finite_f32(spread)
+    else {
+        return GfxError.InvalidArg;
+    }
+    let cr, mr = dl_clamp_radii8(radii, w, h);
+    if dl_radii8_is_circular(cr) {
+        return dl_push_inset_shadow(dl, x, y, w, h, dl_radii8_to_radii4(cr), ox, oy, blur, spread, rgba);
+    }
+    let need_geom = ox != 0.0 || oy != 0.0 || spread != 0.0;
+    let extra: i64 = 32 + (if need_geom { 12 } else { 0 });
+    let rerr = dl_reserve_sideband(dl, extra);
+    guard rerr == GfxError.Ok else { return rerr; }
+    let start = dl.text_buf.len as! u32;
+    dl_append_radii8(dl.text_buf, cr);
+    if need_geom {
+        binary::write_f32le(dl.text_buf, ox);
+        binary::write_f32le(dl.text_buf, oy);
+        binary::write_f32le(dl.text_buf, spread);
+    }
+    dl.cmds.push(DisplayCmd {
+        kind:       CMD_INSET_SHADOW,
+        flags:      DL_FLAG_RADII8,
+        x:          x,
+        y:          y,
+        w:          w,
+        h:          h,
+        p0:         mr,
+        p1:         if blur > 0.0 { blur } else { 0.0 },
+        rgba:       rgba,
+        text_start: start,
+        text_len:   extra as! u32,
+    });
+    return GfxError.Ok;
+}
+
+fn dl_push_gradient_radii8(
+    dl:        DisplayList&,
+    x:         f32,
+    y:         f32,
+    w:         f32,
+    h:         f32,
+    kind:      GradientKind,
+    angle_deg: f32,
+    radii:     EllipticalRadii,
+    stops:     const GradientStop[:],
+    opacity:   f32                = 1.0,
+    radial:    RadialGradientGeom = RadialGradientGeom { .. },
+) -> GfxError {
+    guard dl_gradient_stops_valid(stops) else { return GfxError.InvalidArg; }
+    guard dl_is_finite_f32(x) && dl_is_finite_f32(y) && dl_is_finite_f32(w) && dl_is_finite_f32(h)
+        && dl_is_finite_f32(angle_deg) && dl_is_finite_f32(opacity)
+    else {
+        return GfxError.InvalidArg;
+    }
+    let cr, mr = dl_clamp_radii8(radii, w, h);
+    if dl_radii8_is_circular(cr) {
+        return dl_push_gradient(
+            dl, x, y, w, h, kind, angle_deg, dl_radii8_to_radii4(cr), stops, opacity, radial,
+        );
+    }
+    var gflags = dl_gradient_flags(kind) | DL_FLAG_RADII8;
+    let use_rgeom = (gflags & DL_FLAG_GRAD_RADIAL) != 0 && radial.explicit;
+    if use_rgeom {
+        guard dl_is_finite_f32(radial.cx) && dl_is_finite_f32(radial.cy)
+            && dl_is_finite_f32(radial.rx) && dl_is_finite_f32(radial.ry)
+            && radial.rx > 0.0 && radial.ry > 0.0
+        else {
+            return GfxError.InvalidArg;
+        }
+        gflags |= DL_FLAG_GRAD_RADIAL_GEOM;
+    }
+    let fast_2stop = stops.len == 2
+        && dl_fabs_f32(stops[0].pos) <= 0.0001
+        && dl_fabs_f32(stops[1].pos - 1.0) <= 0.0001;
+    let extra: i64 = 32
+        + (if use_rgeom { 16 } else { 0 })
+        + (if fast_2stop { 0 } else { 4 + stops.len * 8 });
+    let rerr = dl_reserve_sideband(dl, extra);
+    guard rerr == GfxError.Ok else { return rerr; }
+    let start = dl.text_buf.len as! u32;
+    dl_append_radii8(dl.text_buf, cr);
+    if use_rgeom {
+        binary::write_f32le(dl.text_buf, radial.cx);
+        binary::write_f32le(dl.text_buf, radial.cy);
+        binary::write_f32le(dl.text_buf, radial.rx);
+        binary::write_f32le(dl.text_buf, radial.ry);
+    }
+    var cmd_rgba: u32 = dl_scale_rgba_alpha(0xFFFFFFFF, opacity);
+    var cmd_res:  u32 = 0;
+    if fast_2stop {
+        cmd_rgba = dl_scale_rgba_alpha(stops[0].rgba, opacity);
+        cmd_res = dl_scale_rgba_alpha(stops[1].rgba, opacity);
+    } else {
+        dl_append_gradient_stops(dl.text_buf, stops);
+    }
+    dl.cmds.push(DisplayCmd {
+        kind:        CMD_GRADIENT,
+        flags:       gflags,
+        x:           x,
+        y:           y,
+        w:           w,
+        h:           h,
+        p0:          mr,
+        p1:          angle_deg,
+        rgba:        cmd_rgba,
+        resource_id: cmd_res,
+        text_start:  start,
+        text_len:    extra as! u32,
+    });
+    return GfxError.Ok;
+}
+
+fn dl_push_glass_radii8(
+    dl:    DisplayList&,
+    x:     f32,
+    y:     f32,
+    w:     f32,
+    h:     f32,
+    radii: EllipticalRadii,
+    rgba:  u32,
+) -> GfxError {
+    let cr, mr = dl_clamp_radii8(radii, w, h);
+    if dl_radii8_is_circular(cr) {
+        return dl_push_glass_radii(dl, x, y, w, h, dl_radii8_to_radii4(cr), rgba);
+    }
+    let rerr = dl_reserve_sideband(dl, 32);
+    guard rerr == GfxError.Ok else { return rerr; }
+    let start = dl.text_buf.len as! u32;
+    dl_append_radii8(dl.text_buf, cr);
+    dl.cmds.push(DisplayCmd {
+        kind:       CMD_GLASS,
+        flags:      DL_FLAG_RADII8,
+        x:          x,
+        y:          y,
+        w:          w,
+        h:          h,
+        p0:         mr,
+        rgba:       rgba,
+        text_start: start,
+        text_len:   32,
+    });
+    return GfxError.Ok;
+}
+
+fn dl_push_rounded_clip_radii8(
+    dl:    DisplayList&,
+    x:     f32,
+    y:     f32,
+    w:     f32,
+    h:     f32,
+    radii: EllipticalRadii,
+) -> GfxError {
+    let cr, mr = dl_clamp_radii8(radii, w, h);
+    if dl_radii8_is_circular(cr) {
+        return dl_push_rounded_clip(dl, x, y, w, h, dl_radii8_to_radii4(cr));
+    }
+    let cap_depth = if dl.limits.max_clip_depth < MAX_DISPLAY_CLIP_DEPTH {
+        dl.limits.max_clip_depth
+    } else {
+        MAX_DISPLAY_CLIP_DEPTH
+    };
+    guard dl.clip_depth < cap_depth else { return GfxError.LimitExceeded; }
+    let rerr = dl_reserve_sideband(dl, 32);
+    guard rerr == GfxError.Ok else { return rerr; }
+    let start = dl.text_buf.len as! u32;
+    dl_append_radii8(dl.text_buf, cr);
+    dl.cmds.push(DisplayCmd {
+        kind:       CMD_PUSH_CLIP,
+        flags:      DL_FLAG_RADII8,
+        x:          x,
+        y:          y,
+        w:          w,
+        h:          h,
+        p0:         mr,
+        text_start: start,
+        text_len:   32,
+    });
+    dl.clip_depth += 1;
+    return GfxError.Ok;
+}
+
+fn dl_layer_depth_ok(dl: const DisplayList&) -> bool {
+    let cap_depth = if dl.limits.max_layer_depth < MAX_DISPLAY_LAYER_DEPTH {
+        dl.limits.max_layer_depth
+    } else {
+        MAX_DISPLAY_LAYER_DEPTH
+    };
+    return dl.layer_depth < cap_depth;
+}
+
+fn dl_clamp_opacity(opacity: f32) -> f32 {
+    if opacity < 0.0 { return 0.0; }
+    if opacity > 1.0 { return 1.0; }
+    return opacity;
+}
+
+fn dl_push_layer_color_matrix(
+    dl:      DisplayList&,
+    x:       f32,
+    y:       f32,
+    w:       f32,
+    h:       f32,
+    matrix:  const f32[:],
+    opacity: f32             = 1.0,
+    radii:   EllipticalRadii = EllipticalRadii { .. },
+) -> GfxError {
+    guard matrix.len == 20
+        && dl_is_finite_f32(x) && dl_is_finite_f32(y) && dl_is_finite_f32(w) && dl_is_finite_f32(h)
+        && dl_is_finite_f32(opacity)
+    else {
+        return GfxError.InvalidArg;
+    }
+    for i in 20 {
+        guard dl_is_finite_f32(matrix[i]) else { return GfxError.InvalidArg; }
+    }
+    guard dl_layer_depth_ok(dl) else { return GfxError.LimitExceeded; }
+    let cr, rflag, rbytes = dl_layer_radii_meta(radii, w, h);
+    let extra = rbytes + 80;
+    let rerr = dl_reserve_sideband(dl, extra);
+    guard rerr == GfxError.Ok else { return rerr; }
+    let start = dl.text_buf.len as! u32;
+    dl_append_layer_radii(dl.text_buf, cr, rflag);
+    for i in 20 {
+        binary::write_f32le(dl.text_buf, matrix[i]);
+    }
+    dl.cmds.push(DisplayCmd {
+        kind:       CMD_PUSH_LAYER,
+        flags:      ((LAYER_MODE_COLOR_MATRIX & 0xFF) << 8) | rflag,
+        x:          x,
+        y:          y,
+        w:          w,
+        h:          h,
+        p0:         dl_clamp_opacity(opacity),
+        rgba:       0xFFFFFFFF,
+        text_start: start,
+        text_len:   extra as! u32,
+    });
+    dl.layer_depth += 1;
+    return GfxError.Ok;
+}
+
+fn dl_push_layer_filter_chain(
+    dl:      DisplayList&,
+    x:       f32,
+    y:       f32,
+    w:       f32,
+    h:       f32,
+    ops:     const FilterOp[:],
+    opacity: f32             = 1.0,
+    radii:   EllipticalRadii = EllipticalRadii { .. },
+) -> GfxError {
+    guard ops.len >= 1 && dl_filter_ops_valid(ops)
+        && dl_is_finite_f32(x) && dl_is_finite_f32(y) && dl_is_finite_f32(w) && dl_is_finite_f32(h)
+        && dl_is_finite_f32(opacity)
+    else {
+        return GfxError.InvalidArg;
+    }
+    guard dl_layer_depth_ok(dl) else { return GfxError.LimitExceeded; }
+    let cr, rflag, rbytes = dl_layer_radii_meta(radii, w, h);
+    let extra = rbytes + 4 + ops.len * 16;
+    let rerr = dl_reserve_sideband(dl, extra);
+    guard rerr == GfxError.Ok else { return rerr; }
+    let start = dl.text_buf.len as! u32;
+    dl_append_layer_radii(dl.text_buf, cr, rflag);
+    dl_append_filter_ops(dl.text_buf, ops);
+    dl.cmds.push(DisplayCmd {
+        kind:       CMD_PUSH_LAYER,
+        flags:      ((LAYER_MODE_FILTER_CHAIN & 0xFF) << 8) | rflag,
+        x:          x,
+        y:          y,
+        w:          w,
+        h:          h,
+        p0:         dl_clamp_opacity(opacity),
+        rgba:       0xFFFFFFFF,
+        text_start: start,
+        text_len:   extra as! u32,
+    });
+    dl.layer_depth += 1;
+    return GfxError.Ok;
+}
+
+fn dl_push_layer_backdrop(
+    dl:        DisplayList&,
+    x:         f32,
+    y:         f32,
+    w:         f32,
+    h:         f32,
+    blur_px:   f32               = 0.0,
+    tint_rgba: u32               = 0xFFFFFF00,
+    radii:     EllipticalRadii   = EllipticalRadii { .. },
+    ops:       const FilterOp[:] = [],
+    opacity:   f32               = 1.0,
+) -> GfxError {
+    guard dl_filter_ops_valid(ops)
+        && dl_is_finite_f32(x) && dl_is_finite_f32(y) && dl_is_finite_f32(w) && dl_is_finite_f32(h)
+        && dl_is_finite_f32(blur_px) && dl_is_finite_f32(opacity)
+    else {
+        return GfxError.InvalidArg;
+    }
+    guard dl_layer_depth_ok(dl) else { return GfxError.LimitExceeded; }
+    let cr, rflag, rbytes = dl_layer_radii_meta(radii, w, h);
+    let fc_bytes: i64 = if ops.len > 0 { 4 + ops.len * 16 } else { 0 };
+    let extra = rbytes + fc_bytes;
+    let rerr = dl_reserve_sideband(dl, extra);
+    guard rerr == GfxError.Ok else { return rerr; }
+    let start = if extra > 0 { dl.text_buf.len as! u32 } else { 0 };
+    dl_append_layer_radii(dl.text_buf, cr, rflag);
+    if ops.len > 0 {
+        dl_append_filter_ops(dl.text_buf, ops);
+    }
+    dl.cmds.push(DisplayCmd {
+        kind:       CMD_PUSH_LAYER,
+        flags:      ((LAYER_MODE_BACKDROP & 0xFF) << 8) | rflag,
+        x:          x,
+        y:          y,
+        w:          w,
+        h:          h,
+        p0:         dl_clamp_opacity(opacity),
+        p1:         if blur_px > 0.0 { blur_px } else { 0.0 },
+        rgba:       tint_rgba,
+        text_start: start,
+        text_len:   extra as! u32,
+    });
+    dl.layer_depth += 1;
     return GfxError.Ok;
 }
 
