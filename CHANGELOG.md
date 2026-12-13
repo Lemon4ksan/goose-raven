@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.0](https://github.com/Lemon4ksan/goose-raven/compare/v0.3.0...v0.4.0) (2026-12-13)
+
+
+### Features
+
+* **compositor:** add v0.4.0 elliptical radii, filter chains, backdrop-filter, and element-box shadow cutout ([#6](https://github.com/Lemon4ksan/goose-raven/issues/6)) ([ee7c697](https://github.com/Lemon4ksan/goose-raven/commit/ee7c697167752d772fdec7d2cf961f1396f86093))
+
 ## [0.3.0](https://github.com/Lemon4ksan/goose-raven/compare/v0.2.0...v0.3.0) (2026-12-13)
 
 
