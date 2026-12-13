@@ -558,6 +558,513 @@ fn test_raw_submit_and_blurred_shadows(t: lit::T&) {
     t.assert_true(raven::gfx_draw_frame(), "shadow cache frame 3 ok (deferred retire flush)");
 }
 
+fn test_v030_compositor_builders_and_limits(t: lit::T&) {
+    let null_win = raven::GfxWindow { .. };
+    t.assert_true(raven::window_scale(null_win) == 1.0, "window_scale before init defaults to 1.0");
+
+    var dl = raven::DisplayList { .. };
+    raven::init_display_list(dl);
+    let nan_f = binary::f32_of_bits(0x7FC00000);
+    let inf_f = binary::f32_of_bits(0x7F800000);
+
+    // 4-corner radii: uniform omits sideband, asymmetric writes 16B & CSS §5.5 clamps.
+    let uni_r = raven::CornerRadii { tl: 8.0, tr: 8.0, br: 8.0, bl: 8.0 };
+    let asym_r = raven::CornerRadii { tl: 80.0, tr: 80.0, br: 0.0, bl: 20.0 };
+    t.assert_true(
+        raven::dl_push_rect_radii(dl, 0.0, 0.0, 100.0, 100.0, uni_r, 0xFF0000FF) == raven::GfxError.Ok,
+        "uniform rect radii ok",
+    );
+    t.assert_eq(dl.cmds[0].flags & raven::DL_FLAG_RADII4, 0, "uniform rect omits RADII4");
+    t.assert_eq(dl.cmds[0].text_len, 0, "uniform rect has 0 sideband bytes");
+
+    t.assert_true(
+        raven::dl_push_rect_radii(dl, 0.0, 0.0, 100.0, 100.0, asym_r, 0x00FF00FF) == raven::GfxError.Ok,
+        "asymmetric rect radii ok",
+    );
+    t.assert_true((dl.cmds[1].flags & raven::DL_FLAG_RADII4) != 0, "asymmetric rect sets RADII4");
+    t.assert_eq(dl.cmds[1].text_len, 16, "asymmetric rect writes 16B radii");
+    t.assert_true(dl.cmds[1].p0 == 50.0, "CSS §5.5 clamps tl=80,tr=80 on w=100 to 50.0");
+
+    t.assert_true(
+        raven::dl_push_rect_outline_radii(dl, 0.0, 0.0, 80.0, 40.0, asym_r, 2.0, 0xFFFFFFFF)
+            == raven::GfxError.Ok,
+        "asymmetric outline ok",
+    );
+    t.assert_true(
+        raven::dl_push_glass_radii(dl, 0.0, 0.0, 80.0, 40.0, asym_r, 0xFFFFFF30) == raven::GfxError.Ok,
+        "asymmetric glass ok",
+    );
+    t.assert_true(
+        raven::dl_push_shadow_ex(
+            dl, 4.0, 4.0, 80.0, 40.0, asym_r, 8.0, 0x00000080, raven::ShadowCutout.Interior,
+        ) == raven::GfxError.Ok,
+        "shadow with cutout & radii4 ok",
+    );
+    t.assert_true(
+        (dl.cmds[4].flags & raven::DL_FLAG_SHADOW_CUTOUT) != 0,
+        "shadow sets DL_FLAG_SHADOW_CUTOUT",
+    );
+    t.assert_true(
+        raven::dl_push_rounded_clip(dl, 0.0, 0.0, 80.0, 40.0, asym_r) == raven::GfxError.Ok,
+        "rounded clip 4-corner ok",
+    );
+    t.assert_true(raven::dl_pop_clip(dl) == raven::GfxError.Ok, "pop rounded clip ok");
+
+    // Gradient: 2-stop fast path, multi-stop, radial geom, and invalid input rejection.
+    let stops2: raven::GradientStop[2] = [
+        raven::GradientStop { pos: 0.0, rgba: 0xFF0000FF },
+        raven::GradientStop { pos: 1.0, rgba: 0x0000FFFF },
+    ];
+    let stops3: raven::GradientStop[3] = [
+        raven::GradientStop { pos: 0.0, rgba: 0xFF0000FF },
+        raven::GradientStop { pos: 0.5, rgba: 0x00FF00FF },
+        raven::GradientStop { pos: 1.0, rgba: 0x0000FFFF },
+    ];
+    let g_idx0 = dl.cmds.len;
+    t.assert_true(
+        raven::dl_push_gradient(
+            dl, 0.0, 0.0, 100.0, 50.0, raven::GradientKind.Linear, 90.0, uni_r, stops2[..],
+        ) == raven::GfxError.Ok,
+        "2-stop gradient fast path ok",
+    );
+    t.assert_eq(dl.cmds[g_idx0].kind, raven::CMD_GRADIENT, "cmd kind is CMD_GRADIENT");
+    t.assert_eq(dl.cmds[g_idx0].text_len, 0, "2-stop uniform gradient uses 0 sideband bytes");
+    t.assert_eq(dl.cmds[g_idx0].rgba, 0xFF0000FF, "2-stop stop0 in rgba");
+    t.assert_eq(dl.cmds[g_idx0].resource_id, 0x0000FFFF, "2-stop stop1 in resource_id");
+
+    let rgeom = raven::RadialGradientGeom { cx: 0.3, cy: 0.4, rx: 0.5, ry: 0.5, explicit: true };
+    let g_idx1 = dl.cmds.len;
+    t.assert_true(
+        raven::dl_push_gradient(
+            dl, 0.0, 0.0, 100.0, 50.0, raven::GradientKind.RepeatingRadial, 0.0, asym_r, stops3[..],
+            0.8, rgeom,
+        ) == raven::GfxError.Ok,
+        "3-stop repeating radial gradient with geom ok",
+    );
+    t.assert_true(
+        (dl.cmds[g_idx1].flags & raven::DL_FLAG_GRAD_RADIAL_GEOM) != 0,
+        "radial geom flag set",
+    );
+    t.assert_eq(dl.cmds[g_idx1].text_len, 60, "16B radii + 16B rgeom + 4B hdr + 24B stops = 60B");
+
+    t.assert_true(
+        raven::dl_push_gradient(
+            dl, 0.0, 0.0, 100.0, 50.0, raven::GradientKind.Linear, nan_f, uni_r, stops2[..],
+        ) == raven::GfxError.InvalidArg,
+        "NaN gradient angle rejected",
+    );
+    t.assert_true(
+        raven::dl_push_gradient(
+            dl, 0.0, 0.0, 100.0, 50.0, raven::GradientKind.Linear, 90.0, uni_r, stops2[0..1],
+        ) == raven::GfxError.InvalidArg,
+        "1-stop gradient rejected",
+    );
+
+    // Inset shadow & image subrect validation.
+    let is_idx = dl.cmds.len;
+    t.assert_true(
+        raven::dl_push_inset_shadow(dl, 0.0, 0.0, 80.0, 40.0, uni_r, 0.0, 0.0, 6.0, 0.0, 0x00000060)
+            == raven::GfxError.Ok,
+        "symmetric inset shadow fast path ok",
+    );
+    t.assert_eq(dl.cmds[is_idx].text_len, 0, "symmetric uniform inset shadow uses 0 sideband");
+    t.assert_true(
+        raven::dl_push_inset_shadow(dl, 0.0, 0.0, 80.0, 40.0, asym_r, 2.0, 3.0, 6.0, 1.0, 0x00000060)
+            == raven::GfxError.Ok,
+        "offset 4-corner inset shadow ok",
+    );
+    t.assert_true(
+        raven::dl_push_inset_shadow(dl, 0.0, 0.0, 80.0, 40.0, uni_r, nan_f, 0.0, 6.0, 0.0, 0x00000060)
+            == raven::GfxError.InvalidArg,
+        "NaN inset shadow rejected",
+    );
+    t.assert_true(
+        raven::dl_push_image_subrect(
+            dl, 5, 0.0, 0.0, 32.0, 32.0, raven::UvRect { u0: 0.25, v0: 0.25, u1: 0.75, v1: 0.75 },
+        ) == raven::GfxError.Ok,
+        "valid image subrect ok",
+    );
+    t.assert_true(
+        raven::dl_push_image_subrect(
+            dl, 5, 0.0, 0.0, 32.0, 32.0, raven::UvRect { u0: 0.8, v0: 0.0, u1: 0.2, v1: 1.0 },
+        ) == raven::GfxError.InvalidArg,
+        "inverted UV subrect rejected",
+    );
+    t.assert_true(
+        raven::dl_push_image_subrect(
+            dl, 5, 0.0, 0.0, 32.0, 32.0, raven::UvRect { u0: 0.0, v0: 0.0, u1: inf_f, v1: 1.0 },
+        ) == raven::GfxError.InvalidArg,
+        "Inf UV subrect rejected",
+    );
+}
+
+fn test_v030_transform_and_layer_limits(t: lit::T&) {
+    var dl = raven::DisplayList { .. };
+    raven::init_display_list(dl);
+    let nan_f = binary::f32_of_bits(0x7FC00000);
+    t.assert_true(
+        raven::dl_push_transform(dl, raven::Transform2D { a: nan_f, .. }) == raven::GfxError.InvalidArg,
+        "NaN transform rejected",
+    );
+    t.assert_true(
+        raven::dl_push_layer(dl, 0.0, 0.0, 50.0, 50.0, nan_f) == raven::GfxError.InvalidArg,
+        "NaN layer opacity rejected",
+    );
+    t.assert_true(raven::dl_pop_transform(dl) == raven::GfxError.Ok && dl.cmds.len == 0, "pop transform at 0 no-op");
+    t.assert_true(raven::dl_pop_layer(dl) == raven::GfxError.Ok && dl.cmds.len == 0, "pop layer at 0 no-op");
+    for _ in 32 {
+        t.assert_true(
+            raven::dl_push_transform(dl, raven::Transform2D { tx: 1.0, .. }) == raven::GfxError.Ok,
+            "transform push within 32 ok",
+        );
+    }
+    t.assert_true(
+        raven::dl_push_transform(dl, raven::Transform2D { .. }) == raven::GfxError.LimitExceeded,
+        "33rd transform push fails closed",
+    );
+    t.assert_true(raven::dl_balance_transforms(dl) == raven::GfxError.Ok, "balance transforms ok");
+    t.assert_eq(dl.transform_depth, 0, "transform_depth back to 0");
+
+    for _ in 16 {
+        t.assert_true(
+            raven::dl_push_layer(dl, 0.0, 0.0, 20.0, 20.0, 0.5) == raven::GfxError.Ok,
+            "layer push within 16 ok",
+        );
+    }
+    t.assert_true(
+        raven::dl_push_layer(dl, 0.0, 0.0, 20.0, 20.0, 0.5) == raven::GfxError.LimitExceeded,
+        "17th layer push fails closed",
+    );
+    t.assert_true(raven::dl_balance_layers(dl) == raven::GfxError.Ok, "balance layers ok");
+    t.assert_eq(dl.layer_depth, 0, "layer_depth back to 0");
+
+    // Uniform-radius layer must emit DL_FLAG_RADII4 + 16B sideband (p0 stores opacity, not radius).
+    let l_zero = dl.cmds.len;
+    t.assert_true(
+        raven::dl_push_layer(dl, 0.0, 0.0, 64.0, 64.0, 1.0, raven::LAYER_MODE_BACKDROP) == raven::GfxError.Ok,
+        "zero-radius backdrop layer ok",
+    );
+    t.assert_eq(dl.cmds[l_zero].flags & raven::DL_FLAG_RADII4, 0, "zero-radius layer omits DL_FLAG_RADII4");
+    t.assert_eq(dl.cmds[l_zero].text_len, 0, "zero-radius layer uses 0 sideband");
+    let l_uni = dl.cmds.len;
+    let r_uni = raven::CornerRadii { tl: 16.0, tr: 16.0, br: 16.0, bl: 16.0 };
+    t.assert_true(
+        raven::dl_push_layer(dl, 0.0, 0.0, 64.0, 64.0, 0.75, raven::LAYER_MODE_BACKDROP, 8.0, 0xFFFFFF40, r_uni)
+            == raven::GfxError.Ok,
+        "uniform-radius backdrop layer ok",
+    );
+    t.assert_true(
+        (dl.cmds[l_uni].flags & raven::DL_FLAG_RADII4) != 0,
+        "uniform-radius layer sets DL_FLAG_RADII4",
+    );
+    t.assert_eq(dl.cmds[l_uni].text_len, 16, "uniform-radius layer encodes 16B radii sideband");
+    t.assert_true(raven::dl_balance_layers(dl) == raven::GfxError.Ok, "balance backdrop layers ok");
+}
+
+fn push_malformed_v030_cmds(dl: raven::DisplayList&, tex: u32) {
+    let nan_f = binary::f32_of_bits(0x7FC00000);
+    let inf_f = binary::f32_of_bits(0x7F800000);
+    // Truncated & wrapping sideband spans + invalid UVs + NaN/Inf fields.
+    dl.cmds.push(raven::DisplayCmd {
+        kind: raven::CMD_RECT, flags: raven::DL_FLAG_RADII4, w: 40.0, h: 40.0,
+        rgba: 0xFF0000FF, text_start: 0, text_len: 8,
+    });
+    dl.cmds.push(raven::DisplayCmd {
+        kind: raven::CMD_RECT, flags: raven::DL_FLAG_RADII4, w: 40.0, h: 40.0,
+        rgba: 0xFF0000FF, text_start: 0xFFFFFFF0, text_len: 16,
+    });
+    dl.cmds.push(raven::DisplayCmd {
+        kind: raven::CMD_GRADIENT, flags: raven::DL_FLAG_GRAD_RADIAL_GEOM, w: 40.0, h: 40.0,
+        rgba: 0xFF0000FF, text_start: 0, text_len: 4,
+    });
+    dl.cmds.push(raven::DisplayCmd {
+        kind: raven::CMD_INSET_SHADOW, w: 40.0, h: 40.0, p1: 4.0,
+        rgba: 0x00000080, text_start: 0, text_len: 4,
+    });
+    dl.cmds.push(raven::DisplayCmd {
+        kind:        raven::CMD_IMAGE_SUBRECT, w: 40.0, h: 40.0, rgba: 0xFFFFFFFF,
+        resource_id: tex, text_start: 0, text_len: 4,
+    });
+    dl.cmds.push(raven::DisplayCmd {
+        kind: raven::CMD_PUSH_TRANSFORM, x: nan_f, h: inf_f,
+    });
+    // Extreme-scale (overflows coords to Inf) and zero-scale transforms + negative clip dims.
+    let huge_stops: raven::GradientStop[2] = [
+        raven::GradientStop { pos: -1.0e38, rgba: 0xFF0000FF },
+        raven::GradientStop { pos: 1.0e38, rgba: 0x0000FFFF },
+    ];
+    let _ = raven::dl_push_gradient(
+        dl, 0.0, 0.0, 40.0, 40.0, raven::GradientKind.RepeatingLinear, 45.0,
+        raven::CornerRadii { .. }, huge_stops[..],
+    );
+    let _ = raven::dl_push_gradient(
+        dl, 0.0, 0.0, 40.0, 40.0, raven::GradientKind.RepeatingRadial, 0.0,
+        raven::CornerRadii { .. }, huge_stops[..], 1.0,
+        raven::RadialGradientGeom { cx: 0.5, cy: 0.5, rx: 1.0e-5, ry: 1.0e-5, explicit: true },
+    );
+    let _ = raven::dl_push_inset_shadow(
+        dl, 0.0, 0.0, 40.0, 40.0, raven::CornerRadii { .. }, 1.0e38, 1.0e38, 4.0, 1.0e38, 0x000000FF,
+    );
+    let _ = raven::dl_push_transform(dl, raven::Transform2D { a: 1.0e30, d: 1.0e30, tx: 1.0e30, ty: 1.0e30, .. });
+    dl.cmds.push(raven::DisplayCmd { kind: raven::CMD_PUSH_CLIP, x: 10.0, y: 10.0, w: -50.0, h: -20.0 });
+    let _ = raven::dl_push_rect_radii(
+        dl, 10.0, 10.0, 1.0e20, 1.0e20, raven::CornerRadii { tl: 1.0e19, tr: 0.0, br: 0.0, bl: 0.0 }, 0xFF0000FF,
+    );
+    let _ = raven::dl_push_gradient(
+        dl, 10.0, 10.0, 1.0e20, 1.0e20, raven::GradientKind.Linear, 90.0,
+        raven::CornerRadii { .. }, huge_stops[..],
+    );
+    let _ = raven::dl_pop_clip(dl);
+    let _ = raven::dl_pop_transform(dl);
+    let _ = raven::dl_push_transform(dl, raven::Transform2D { a: 0.0, d: 0.0, .. });
+    let _ = raven::dl_push_rect(dl, 0.0, 0.0, 40.0, 40.0, 4.0, 0x00FF00FF);
+    let _ = raven::dl_push_gradient(
+        dl, 0.0, 0.0, 40.0, 40.0, raven::GradientKind.Linear, 90.0,
+        raven::CornerRadii { .. }, huge_stops[..],
+    );
+    let _ = raven::dl_pop_transform(dl);
+    // Nested opacity=0.0 layer inside outer layer must suppress text replay.
+    let _ = raven::dl_push_layer(dl, 0.0, 0.0, 60.0, 30.0, 0.8, raven::LAYER_MODE_OPACITY);
+    let _ = raven::dl_push_layer(dl, 0.0, 0.0, 60.0, 30.0, 0.0, raven::LAYER_MODE_OPACITY);
+    let _ = raven::dl_push_text(dl, 0, 14.0, 4.0, 4.0, "Hidden", 0xFFFFFFFF);
+    let _ = raven::dl_pop_layer(dl);
+    let _ = raven::dl_pop_layer(dl);
+
+    dl.cmds.push(raven::DisplayCmd { kind: raven::CMD_POP_TRANSFORM });
+    dl.cmds.push(raven::DisplayCmd { kind: raven::CMD_POP_TRANSFORM });
+    dl.cmds.push(raven::DisplayCmd { kind: raven::CMD_POP_LAYER });
+    for _ in 36 {
+        dl.cmds.push(raven::DisplayCmd { kind: raven::CMD_PUSH_TRANSFORM, x: 1.0, h: 1.0 });
+    }
+    for _ in 20 {
+        dl.cmds.push(raven::DisplayCmd { kind: raven::CMD_PUSH_LAYER, w: 20.0, h: 20.0, p0: 0.5 });
+    }
+}
+
+fn test_v030_compositor_null_runtime_and_hardening(t: lit::T&) {
+    let cfg = raven::GfxConfig {
+        backend:               raven::GfxBackend.Null,
+        headless:              true,
+        disable_render_thread: true,
+    };
+    let ierr = raven::gfx_init(cfg);
+    if ierr == raven::GfxError.LibraryNotFound {
+        lit::skip(t, "Raven shared library not present; v0.3.0 runtime check skipped");
+        return;
+    }
+    t.assert_true(ierr == raven::GfxError.Ok, "gfx_init ok for v0.3.0 runtime test");
+    defer raven::gfx_shutdown();
+
+    var win, werr = raven::create_canvas_window("v0.3.0 Compositor", 320, 240);
+    t.assert_true(werr == raven::GfxError.Ok, "window created");
+    t.assert_true(raven::window_scale(win) > 0.0, "window_scale positive");
+
+    var rgba_4x4: u8[64] = [200; 64];
+    let tex = raven::texture_create_rgba(rgba_4x4[..], 4, 4);
+    let svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"32\" height=\"32\"><rect width=\"32\" height=\"32\" fill=\"#00ff00\"/></svg>";
+    let svg_tex = raven::texture_create_svg(svg, 1.0);
+    let f_def = raven::font_default();
+    t.assert_true(tex != 0 && svg_tex != 0, "RGBA and SVG textures created");
+
+    var dl = raven::DisplayList { .. };
+    raven::init_display_list(dl);
+    let r_quad = raven::CornerRadii { tl: 16.0, tr: 4.0, br: 12.0, bl: 0.0 };
+    let r_big = raven::CornerRadii { tl: 36.0, tr: 0.0, br: 0.0, bl: 0.0 };
+    let stops: raven::GradientStop[3] = [
+        raven::GradientStop { pos: 0.0, rgba: 0xFF0000FF },
+        raven::GradientStop { pos: 0.5, rgba: 0x00FF00FF },
+        raven::GradientStop { pos: 1.0, rgba: 0x0000FFFF },
+    ];
+    let _ = raven::dl_push_rect_radii(dl, 10.0, 10.0, 80.0, 50.0, r_quad, 0x334455FF);
+    let _ = raven::dl_push_rect_radii(dl, 100.0, 10.0, 48.0, 48.0, r_big, 0x554433FF);
+    let _ = raven::dl_push_rect_outline_radii(dl, 10.0, 10.0, 80.0, 50.0, r_quad, 2.0, 0xFFFFFFFF);
+    let _ = raven::dl_push_shadow_ex(dl, 12.0, 14.0, 80.0, 50.0, r_quad, 8.0, 0x00000060, raven::ShadowCutout.Interior);
+    let _ = raven::dl_push_inset_shadow(dl, 10.0, 10.0, 80.0, 50.0, r_quad, 2.0, 3.0, 8.0, 1.0, 0x00000070);
+    let _ = raven::dl_push_gradient(
+        dl, 10.0, 70.0, 120.0, 40.0, raven::GradientKind.Linear, 135.0, r_quad, stops[..],
+    );
+    let _ = raven::dl_push_gradient(
+        dl, 140.0, 70.0, 100.0, 60.0, raven::GradientKind.Radial, 0.0, r_quad, stops[..], 1.0,
+        raven::RadialGradientGeom { cx: 0.3, cy: 0.4, rx: 0.6, ry: 0.6, explicit: true },
+    );
+    let _ = raven::dl_push_rounded_clip(dl, 10.0, 120.0, 64.0, 64.0, r_quad);
+    let _ = raven::dl_push_image(dl, svg_tex, 10.0, 120.0, 64.0, 64.0, 0xFFFFFFFF);
+    let _ = raven::dl_push_image_subrect(
+        dl, tex, 14.0, 124.0, 24.0, 24.0, raven::UvRect { u0: 0.0, v0: 0.0, u1: 0.5, v1: 0.5 },
+    );
+    let _ = raven::dl_pop_clip(dl);
+
+    // Axis-aligned + rotated transforms & isolated opacity/blur/backdrop layers.
+    let _ = raven::dl_push_transform(dl, raven::Transform2D { a: 1.2, d: 1.2, tx: 5.0, ty: 5.0, .. });
+    let _ = raven::dl_push_rect_radii(dl, 0.0, 0.0, 20.0, 20.0, r_quad, 0xAABBCCFF);
+    let _ = raven::dl_push_transform(dl, raven::Transform2D { a: 0.866, b: 0.5, c: -0.5, d: 0.866, tx: 100.0, ty: 20.0 });
+    let _ = raven::dl_push_rect(dl, 0.0, 0.0, 30.0, 20.0, 0.0, 0xFF8800FF);
+    let _ = raven::dl_push_rect(dl, 0.0, 0.0, 30.0, 20.0, 6.0, 0x0088FFFF);
+    let _ = raven::dl_pop_transform(dl);
+    let _ = raven::dl_pop_transform(dl);
+
+    let _ = raven::dl_push_layer(dl, 180.0, 10.0, 100.0, 80.0, 0.5, raven::LAYER_MODE_OPACITY);
+    let _ = raven::dl_push_rect(dl, 180.0, 10.0, 60.0, 60.0, 8.0, 0xFF0000FF);
+    let _ = raven::dl_push_rect(dl, 200.0, 20.0, 60.0, 60.0, 8.0, 0x00FF00FF);
+    let _ = raven::dl_push_text(dl, f_def, 14.0, 186.0, 30.0, "Layer", 0xFFFFFFFF);
+    let _ = raven::dl_pop_layer(dl);
+
+    let _ = raven::dl_push_layer(dl, 180.0, 100.0, 80.0, 50.0, 1.0, raven::LAYER_MODE_BLUR, 4.0);
+    let _ = raven::dl_push_rect(dl, 190.0, 110.0, 40.0, 30.0, 4.0, 0xFFFFFFFF);
+    let _ = raven::dl_pop_layer(dl);
+
+    let _ = raven::dl_push_layer(dl, 180.0, 160.0, 80.0, 40.0, 1.0, raven::LAYER_MODE_BACKDROP, 8.0, 0xFFFFFF30, r_quad);
+    let _ = raven::dl_pop_layer(dl);
+
+    t.assert_true(raven::submit_display_list(win, dl) == raven::GfxError.Ok, "submit v0.3.0 DL ok");
+    t.assert_true(raven::gfx_draw_frame(), "v0.3.0 frame 1 ok");
+    t.assert_true(raven::gfx_draw_frame(), "v0.3.0 frame 2 ok (cache reuse)");
+
+    // Malformed / adversarial commands must fail closed without crash.
+    var bad = raven::DisplayList { .. };
+    raven::init_display_list(bad);
+    push_malformed_v030_cmds(bad, tex);
+    t.assert_true(raven::submit_display_list(win, bad) == raven::GfxError.Ok, "submit malformed v0.3.0 DL ok");
+    t.assert_true(raven::gfx_draw_frame(), "malformed v0.3.0 draw_frame safe");
+
+    raven::texture_destroy(tex);
+    raven::texture_destroy(svg_tex);
+}
+
+fn px_at(rgba: const u8[:], w: i32, x: i32, y: i32) -> u8, u8, u8, u8 {
+    let off: i64 = ((y as i64) * w + x) * 4;
+    guard off >= 0 && off + 3 < rgba.len else { return 0, 0, 0, 0; }
+    return rgba[off], rgba[off + 1], rgba[off + 2], rgba[off + 3];
+}
+
+fn test_v030_vulkan_pixel_verification(t: lit::T&) {
+    let cfg = raven::GfxConfig {
+        backend:               raven::GfxBackend.Vulkan,
+        headless:              false,
+        disable_vsync:         true,
+        disable_render_thread: true,
+        ui_scale:              1.0,
+    };
+    let ierr = raven::gfx_init(cfg);
+    if ierr != raven::GfxError.Ok {
+        lit::skip(t, "Vulkan backend unavailable; live GPU pixel verification skipped");
+        return;
+    }
+    defer raven::gfx_shutdown();
+
+    var win, werr = raven::create_canvas_window_ex("v0.3.0 GPU", 256, 256, raven::WIN_FLAG_HIDDEN);
+    if werr != raven::GfxError.Ok {
+        lit::skip(t, "Hidden Vulkan window unavailable; pixel verification skipped");
+        return;
+    }
+    raven::set_window_clear_color(win, 0x000000FF);
+
+    // 2x1 atlas texture: left pixel red, right pixel blue.
+    let atlas_px: u8[8] = [255, 0, 0, 255, 0, 0, 255, 255];
+    let atlas_tex = raven::texture_create_rgba(atlas_px[..], 2, 1);
+    let svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"64\" height=\"64\"><rect width=\"64\" height=\"64\" fill=\"#00ff00\"/></svg>";
+    let svg_tex = raven::texture_create_svg(svg, 1.0);
+
+    var dl = raven::DisplayList { .. };
+    raven::init_display_list(dl);
+    // 1. Asymmetric 4-corner rect at (0,0)-(64,64): tl=24 rounded, tr=0 sharp.
+    let _ = raven::dl_push_rect_radii(
+        dl, 0.0, 0.0, 64.0, 64.0,
+        raven::CornerRadii { tl: 24.0, tr: 0.0, br: 0.0, bl: 0.0 },
+        0xFF0000FF,
+    );
+    // 2. SVG inside uniform rounded clip at (80,0)-(144,64), r=24.
+    let _ = raven::dl_push_clip(dl, 80.0, 0.0, 64.0, 64.0, 24.0);
+    let _ = raven::dl_push_image(dl, svg_tex, 80.0, 0.0, 64.0, 64.0, 0xFFFFFFFF);
+    let _ = raven::dl_pop_clip(dl);
+    // 3. Linear gradient (90deg red->blue) at (0,80)-(64,144).
+    let gstops: raven::GradientStop[2] = [
+        raven::GradientStop { pos: 0.0, rgba: 0xFF0000FF },
+        raven::GradientStop { pos: 1.0, rgba: 0x0000FFFF },
+    ];
+    let _ = raven::dl_push_gradient(
+        dl, 0.0, 80.0, 64.0, 64.0, raven::GradientKind.Linear, 90.0, raven::CornerRadii { .. }, gstops[..],
+    );
+    // 4. Image subrect sampling right blue half [0.5..1.0] at (80,80)-(144,144).
+    let _ = raven::dl_push_image_subrect(
+        dl, atlas_tex, 80.0, 80.0, 64.0, 64.0, raven::UvRect { u0: 0.5, v0: 0.0, u1: 1.0, v1: 1.0 },
+    );
+    // 5. Isolated opacity=0.5 layer with overlapping opaque red then opaque green at (0,160)-(64,224).
+    let _ = raven::dl_push_layer(dl, 0.0, 160.0, 64.0, 64.0, 0.5, raven::LAYER_MODE_OPACITY);
+    let _ = raven::dl_push_rect(dl, 0.0, 160.0, 64.0, 64.0, 0.0, 0xFF0000FF);
+    let _ = raven::dl_push_rect(dl, 16.0, 176.0, 48.0, 48.0, 0.0, 0x00FF00FF);
+    let _ = raven::dl_pop_layer(dl);
+    // 6. Inset shadow on white box at (80,160)-(144,224).
+    let _ = raven::dl_push_rect(dl, 80.0, 160.0, 64.0, 64.0, 0.0, 0xFFFFFFFF);
+    let _ = raven::dl_push_inset_shadow(
+        dl, 80.0, 160.0, 64.0, 64.0, raven::CornerRadii { .. }, 0.0, 12.0, 6.0, 0.0, 0x000000FF,
+    );
+    // 7. Nested opacity=0.0 layer inside outer opacity=0.8 layer suppresses replayed text at (160,0)-(224,64).
+    let f_def = raven::font_default();
+    let _ = raven::dl_push_layer(dl, 160.0, 0.0, 64.0, 64.0, 0.8, raven::LAYER_MODE_OPACITY);
+    let _ = raven::dl_push_layer(dl, 160.0, 0.0, 64.0, 64.0, 0.0, raven::LAYER_MODE_OPACITY);
+    let _ = raven::dl_push_text(dl, f_def, 32.0, 164.0, 12.0, "MMMM", 0xFFFFFFFF);
+    let _ = raven::dl_pop_layer(dl);
+    let _ = raven::dl_pop_layer(dl);
+    // 8. Uniform-radius (24px) backdrop layer at (160,80)-(224,144) preserves 24px corner radius (not opacity=1.0).
+    let _ = raven::dl_push_layer(
+        dl, 160.0, 80.0, 64.0, 64.0, 1.0, raven::LAYER_MODE_BACKDROP, 8.0, 0xFFFFFFFF,
+        raven::CornerRadii { tl: 24.0, tr: 24.0, br: 24.0, bl: 24.0 },
+    );
+    let _ = raven::dl_pop_layer(dl);
+
+    t.assert_true(raven::submit_display_list(win, dl) == raven::GfxError.Ok, "GPU submit ok");
+    t.assert_true(raven::gfx_draw_frame(), "GPU draw_frame ok");
+
+    var cap: u8[>..] = [];
+    let cw, ch, cok = raven::capture_window_rgba(win, cap);
+    if !cok || cw < 230 || ch < 230 {
+        lit::skip(t, "Vulkan capture unavailable");
+        return;
+    }
+    // Check 1: asymmetric 4-corner rect (tl=24 rounded -> black at (2,2), tr=0 sharp -> red at (62,2)).
+    let r1, _, _, _ = px_at(cap[..], cw, 2, 2);
+    let r2, _, _, _ = px_at(cap[..], cw, 62, 2);
+    t.assert_true(r1 < 16, "asymmetric rect tl corner is rounded/black");
+    t.assert_true(r2 > 220, "asymmetric rect tr corner is sharp/red");
+    // Check 2: SVG rounded-clip (corner (82,2) black, center (112,32) green).
+    let _, sg1, _, _ = px_at(cap[..], cw, 82, 2);
+    let _, sg2, _, _ = px_at(cap[..], cw, 112, 32);
+    t.assert_true(sg1 < 16, "SVG corner is rounded-clipped on GPU");
+    t.assert_true(sg2 > 220, "SVG center is green");
+    // Check 3: linear gradient left red, right blue.
+    let gl_r, _, gl_b, _ = px_at(cap[..], cw, 4, 112);
+    let gr_r, _, gr_b, _ = px_at(cap[..], cw, 60, 112);
+    t.assert_true(gl_r > 200 && gl_b < 50, "gradient left edge is red");
+    t.assert_true(gr_b > 200 && gr_r < 50, "gradient right edge is blue");
+    // Check 4: image subrect right half is blue (no red bleed).
+    let sr_r, _, sr_b, _ = px_at(cap[..], cw, 112, 112);
+    t.assert_true(sr_b > 200 && sr_r < 30, "CMD_IMAGE_SUBRECT samples blue right half");
+    // Check 5: isolated opacity=0.5 overlap has ZERO red bleed-through (pure 50% green over black).
+    let lr, lg, _, _ = px_at(cap[..], cw, 32, 192);
+    t.assert_true(lr < 8 && lg > 100 && lg < 155, "isolated opacity layer prevents red bleed-through");
+    // Check 6: inset shadow darkens top edge (112, 164) relative to center (112, 210).
+    let is_top, _, _, _ = px_at(cap[..], cw, 112, 164);
+    let is_bot, _, _, _ = px_at(cap[..], cw, 112, 210);
+    t.assert_true(is_top < 80 && is_bot > 220, "inset shadow darkens top edge and leaves bottom white");
+    // Check 7: nested opacity=0.0 layer suppresses replayed text pixels in (160..224, 0..64).
+    var max_hidden_r: u8 = 0;
+    for hy in 8..48 {
+        for hx in 164..220 {
+            let hr, _, _, _ = px_at(cap[..], cw, hx as! i32, hy as! i32);
+            if hr > max_hidden_r { max_hidden_r = hr; }
+        }
+    }
+    t.assert_true(max_hidden_r < 8, "nested opacity=0.0 layer suppresses replayed text");
+    // Check 8: uniform-radius backdrop layer rounds corner (162, 82) while filling center (192, 112).
+    let bd_cor, _, _, _ = px_at(cap[..], cw, 162, 82);
+    let bd_ctr, _, _, _ = px_at(cap[..], cw, 192, 112);
+    t.assert_true(bd_cor < 16 && bd_ctr > 40, "uniform-radius backdrop layer preserves corner radius");
+
+    raven::texture_destroy(atlas_tex);
+    raven::texture_destroy(svg_tex);
+}
+
 fn main() {
     var runner = lit::new_runner("goose-raven Standalone Bridge Suite", lit::Verbosity.Verbose);
     lit::run_case(runner, "1. DisplayList Primitives & Clear", test_display_list_primitives);
@@ -566,6 +1073,10 @@ fn main() {
     lit::run_case(runner, "4. Uninitialized & Missing-Library Safety", test_uninit_and_missing_library_safety);
     lit::run_case(runner, "5. Headless Null-Backend Batch & Events", test_headless_null_backend_batch_and_events);
     lit::run_case(runner, "6. Raw Batch Submit & Blurred Shadow Cache", test_raw_submit_and_blurred_shadows);
+    lit::run_case(runner, "7. v0.3.0 Compositor Builders & Limits", test_v030_compositor_builders_and_limits);
+    lit::run_case(runner, "8. v0.3.0 Transform & Layer Limits", test_v030_transform_and_layer_limits);
+    lit::run_case(runner, "9. v0.3.0 Null Runtime & Hardening", test_v030_compositor_null_runtime_and_hardening);
+    lit::run_case(runner, "10. v0.3.0 Vulkan Pixel Verification", test_v030_vulkan_pixel_verification);
     let ok = lit::finish(runner);
     assert(ok);
 }

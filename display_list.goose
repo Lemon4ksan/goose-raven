@@ -7,20 +7,45 @@
 namespace raven;
 
 import std;
+import binary;
 
-const CMD_RECT:         u32 = 1;
-const CMD_RECT_OUTLINE: u32 = 2;
-const CMD_SHADOW:       u32 = 3;
-const CMD_LINE:         u32 = 4;
-const CMD_CIRCLE:       u32 = 5;
-const CMD_TEXT:         u32 = 6;
-const CMD_IMAGE:        u32 = 7;
-const CMD_GLASS:        u32 = 8;
-const CMD_PUSH_CLIP:    u32 = 9;
-const CMD_POP_CLIP:     u32 = 10;
+const CMD_RECT:           u32 = 1;
+const CMD_RECT_OUTLINE:   u32 = 2;
+const CMD_SHADOW:         u32 = 3;
+const CMD_LINE:           u32 = 4;
+const CMD_CIRCLE:         u32 = 5;
+const CMD_TEXT:           u32 = 6;
+const CMD_IMAGE:          u32 = 7;
+const CMD_GLASS:          u32 = 8;
+const CMD_PUSH_CLIP:      u32 = 9;
+const CMD_POP_CLIP:       u32 = 10;
+const CMD_PUSH_TRANSFORM: u32 = 11;
+const CMD_POP_TRANSFORM:  u32 = 12;
+const CMD_PUSH_LAYER:     u32 = 13;
+const CMD_POP_LAYER:      u32 = 14;
+const CMD_GRADIENT:       u32 = 15;
+const CMD_INSET_SHADOW:   u32 = 16;
+const CMD_IMAGE_SUBRECT:  u32 = 17;
 
-const MAX_DISPLAY_CLIP_DEPTH: u32 = 64;
-const MAX_RGBA_BYTES:         i64 = 67108864;
+const DL_FLAG_FIXED:            u32 = 1;
+const DL_FLAG_RADII4:           u32 = 2;
+const DL_FLAG_GRAD_RADIAL:      u32 = 4;
+const DL_FLAG_GRAD_REPEATING:   u32 = 8;
+const DL_FLAG_GRAD_RADIAL_GEOM: u32 = 16;
+const DL_FLAG_SHADOW_CUTOUT:    u32 = 4;
+const DL_FLAG_LAYER_MODE_MASK:  u32 = 0xFF00;
+
+const LAYER_MODE_OPACITY:      u32 = 0;
+const LAYER_MODE_BLUR:         u32 = 1;
+const LAYER_MODE_COLOR_MATRIX: u32 = 2;
+const LAYER_MODE_BACKDROP:     u32 = 3;
+const LAYER_MODE_FILTER_CHAIN: u32 = 4;
+
+const MAX_DISPLAY_CLIP_DEPTH:      u32 = 64;
+const MAX_DISPLAY_TRANSFORM_DEPTH: u32 = 32;
+const MAX_DISPLAY_LAYER_DEPTH:     u32 = 16;
+const MAX_GRADIENT_STOPS:          i64 = 8;
+const MAX_RGBA_BYTES:              i64 = 67108864;
 
 enum GfxError {
     Ok,
@@ -39,6 +64,56 @@ struct RavenLimits {
     max_display_cmds:       u32 = 131072,
     max_display_text_bytes: u32 = 8388608,
     max_clip_depth:         u32 = MAX_DISPLAY_CLIP_DEPTH,
+    max_transform_depth:    u32 = MAX_DISPLAY_TRANSFORM_DEPTH,
+    max_layer_depth:        u32 = MAX_DISPLAY_LAYER_DEPTH,
+}
+
+struct CornerRadii {
+    tl: f32 = 0.0,
+    tr: f32 = 0.0,
+    br: f32 = 0.0,
+    bl: f32 = 0.0,
+}
+
+struct GradientStop {
+    pos:  f32 = 0.0,
+    rgba: u32 = 0,
+}
+
+enum GradientKind {
+    Linear,
+    Radial,
+    RepeatingLinear,
+    RepeatingRadial,
+}
+
+struct RadialGradientGeom {
+    cx:       f32  = 0.5,
+    cy:       f32  = 0.5,
+    rx:       f32  = 0.70710678,
+    ry:       f32  = 0.70710678,
+    explicit: bool = false,
+}
+
+struct Transform2D {
+    a:  f32 = 1.0,
+    b:  f32 = 0.0,
+    c:  f32 = 0.0,
+    d:  f32 = 1.0,
+    tx: f32 = 0.0,
+    ty: f32 = 0.0,
+}
+
+struct UvRect {
+    u0: f32 = 0.0,
+    v0: f32 = 0.0,
+    u1: f32 = 1.0,
+    v1: f32 = 1.0,
+}
+
+enum ShadowCutout {
+    None,
+    Interior,
 }
 
 // Exact 48-byte zero-padding C-ABI struct matching `GrDisplayCmd` in
@@ -59,10 +134,12 @@ struct DisplayCmd {
 }
 
 root struct DisplayList {
-    limits:     RavenLimits     = RavenLimits { .. },
-    clip_depth: u32             = 0,
-    cmds:       DisplayCmd[>..] = [],
-    text_buf:   u8[>..]         = [],
+    limits:          RavenLimits     = RavenLimits { .. },
+    clip_depth:      u32             = 0,
+    transform_depth: u32             = 0,
+    layer_depth:     u32             = 0,
+    cmds:            DisplayCmd[>..] = [],
+    text_buf:        u8[>..]         = [],
 }
 
 struct TextMetrics {
@@ -109,14 +186,92 @@ fn rgba_buffer_valid(rgba: const u8[:], width: i32, height: i32) -> bool {
 fn init_display_list(dl: DisplayList&, limits: RavenLimits = RavenLimits { .. }) {
     dl.limits = limits;
     dl.clip_depth = 0;
+    dl.transform_depth = 0;
+    dl.layer_depth = 0;
     if dl.cmds.len > 0 { dl.cmds.clear(); }
     if dl.text_buf.len > 0 { dl.text_buf.clear(); }
 }
 
 fn dl_clear(dl: DisplayList&) {
     dl.clip_depth = 0;
+    dl.transform_depth = 0;
+    dl.layer_depth = 0;
     if dl.cmds.len > 0 { dl.cmds.clear(); }
     if dl.text_buf.len > 0 { dl.text_buf.clear(); }
+}
+
+fn dl_is_finite_f32(v: f32) -> bool {
+    return (binary::bits_of_f32(v) & 0x7F800000) != 0x7F800000;
+}
+
+fn dl_min_f32(a: f32, b: f32) -> f32 {
+    return if a < b { a } else { b };
+}
+
+fn dl_max_f32(a: f32, b: f32) -> f32 {
+    return if a > b { a } else { b };
+}
+
+fn dl_fabs_f32(v: f32) -> f32 {
+    return if v < 0.0 { -v } else { v };
+}
+
+fn dl_clamp_radii(r: CornerRadii, w: f32, h: f32) -> CornerRadii, f32 {
+    guard dl_is_finite_f32(w) && dl_is_finite_f32(h) && w > 0.0 && h > 0.0 else {
+        return CornerRadii { .. }, 0.0;
+    }
+    var tl = if dl_is_finite_f32(r.tl) && r.tl > 0.0 { r.tl } else { 0.0 };
+    var tr = if dl_is_finite_f32(r.tr) && r.tr > 0.0 { r.tr } else { 0.0 };
+    var br = if dl_is_finite_f32(r.br) && r.br > 0.0 { r.br } else { 0.0 };
+    var bl = if dl_is_finite_f32(r.bl) && r.bl > 0.0 { r.bl } else { 0.0 };
+
+    // CSS Backgrounds & Borders Level 3 §5.5 overlapping corner reduction.
+    var f: f32 = 1.0;
+    if tl + tr > w { f = dl_min_f32(f, w / (tl + tr)); }
+    if bl + br > w { f = dl_min_f32(f, w / (bl + br)); }
+    if tl + bl > h { f = dl_min_f32(f, h / (tl + bl)); }
+    if tr + br > h { f = dl_min_f32(f, h / (tr + br)); }
+    if f < 1.0 {
+        tl *= f;
+        tr *= f;
+        br *= f;
+        bl *= f;
+    }
+    let mr = dl_max_f32(dl_max_f32(tl, tr), dl_max_f32(br, bl));
+    return CornerRadii { tl: tl, tr: tr, br: br, bl: bl }, mr;
+}
+
+fn dl_radii_is_uniform(r: CornerRadii) -> bool {
+    return dl_fabs_f32(r.tl - r.tr) <= 0.01
+        && dl_fabs_f32(r.tl - r.br) <= 0.01
+        && dl_fabs_f32(r.tl - r.bl) <= 0.01;
+}
+
+fn dl_reserve_sideband(dl: const DisplayList&, extra_bytes: i64) -> GfxError {
+    let max_cmds: i64 = dl.limits.max_display_cmds;
+    let max_text: i64 = dl.limits.max_display_text_bytes;
+    guard dl.cmds.len < max_cmds else { return GfxError.LimitExceeded; }
+    guard extra_bytes >= 0 && extra_bytes <= max_text && dl.text_buf.len <= max_text - extra_bytes
+    else {
+        return GfxError.LimitExceeded;
+    }
+    return GfxError.Ok;
+}
+
+fn dl_append_radii4(buf: u8[>..]&, r: CornerRadii) {
+    binary::write_f32le(buf, r.tl);
+    binary::write_f32le(buf, r.tr);
+    binary::write_f32le(buf, r.br);
+    binary::write_f32le(buf, r.bl);
+}
+
+fn dl_scale_rgba_alpha(rgba: u32, opacity: f32) -> u32 {
+    if opacity >= 0.999 { return rgba; }
+    if opacity <= 0.001 { return rgba & 0xFFFFFF00; }
+    var a = (rgba & 0xFF) * opacity + 0.5;
+    if a < 0.0 { a = 0.0; }
+    if a > 255.0 { a = 255.0; }
+    return (rgba & 0xFFFFFF00) | (a as! u32);
 }
 
 fn dl_push_cmd(dl: DisplayList&, cmd: DisplayCmd) -> GfxError {
@@ -342,6 +497,494 @@ fn dl_balance_clips(dl: DisplayList&) -> GfxError {
         let err = dl_pop_clip(dl);
         guard err == GfxError.Ok else { return err; }
     }
+    return GfxError.Ok;
+}
+
+fn dl_push_rect_radii(
+    dl:    DisplayList&,
+    x:     f32,
+    y:     f32,
+    w:     f32,
+    h:     f32,
+    radii: CornerRadii,
+    rgba:  u32,
+) -> GfxError {
+    let cr, mr = dl_clamp_radii(radii, w, h);
+    if dl_radii_is_uniform(cr) {
+        return dl_push_rect(dl, x, y, w, h, cr.tl, rgba);
+    }
+    let rerr = dl_reserve_sideband(dl, 16);
+    guard rerr == GfxError.Ok else { return rerr; }
+    let start = dl.text_buf.len as! u32;
+    dl_append_radii4(dl.text_buf, cr);
+    dl.cmds.push(DisplayCmd {
+        kind:       CMD_RECT,
+        flags:      DL_FLAG_RADII4,
+        x:          x,
+        y:          y,
+        w:          w,
+        h:          h,
+        p0:         mr,
+        rgba:       rgba,
+        text_start: start,
+        text_len:   16,
+    });
+    return GfxError.Ok;
+}
+
+fn dl_push_rect_outline_radii(
+    dl:        DisplayList&,
+    x:         f32,
+    y:         f32,
+    w:         f32,
+    h:         f32,
+    radii:     CornerRadii,
+    thickness: f32,
+    rgba:      u32,
+) -> GfxError {
+    let cr, mr = dl_clamp_radii(radii, w, h);
+    if dl_radii_is_uniform(cr) {
+        return dl_push_rect_outline(dl, x, y, w, h, cr.tl, thickness, rgba);
+    }
+    let rerr = dl_reserve_sideband(dl, 16);
+    guard rerr == GfxError.Ok else { return rerr; }
+    let start = dl.text_buf.len as! u32;
+    dl_append_radii4(dl.text_buf, cr);
+    dl.cmds.push(DisplayCmd {
+        kind:       CMD_RECT_OUTLINE,
+        flags:      DL_FLAG_RADII4,
+        x:          x,
+        y:          y,
+        w:          w,
+        h:          h,
+        p0:         mr,
+        p1:         thickness,
+        rgba:       rgba,
+        text_start: start,
+        text_len:   16,
+    });
+    return GfxError.Ok;
+}
+
+fn dl_push_shadow_ex(
+    dl:     DisplayList&,
+    x:      f32,
+    y:      f32,
+    w:      f32,
+    h:      f32,
+    radii:  CornerRadii,
+    blur:   f32,
+    rgba:   u32,
+    cutout: ShadowCutout = ShadowCutout.None,
+) -> GfxError {
+    let cr, mr = dl_clamp_radii(radii, w, h);
+    let cut_flag: u32 = match cutout {
+        None => 0,
+        Interior => DL_FLAG_SHADOW_CUTOUT,
+    };
+    if dl_radii_is_uniform(cr) {
+        return dl_push_cmd(dl, DisplayCmd {
+            kind:  CMD_SHADOW,
+            flags: cut_flag,
+            x:     x,
+            y:     y,
+            w:     w,
+            h:     h,
+            p0:    cr.tl,
+            p1:    blur,
+            rgba:  rgba,
+        });
+    }
+    let rerr = dl_reserve_sideband(dl, 16);
+    guard rerr == GfxError.Ok else { return rerr; }
+    let start = dl.text_buf.len as! u32;
+    dl_append_radii4(dl.text_buf, cr);
+    dl.cmds.push(DisplayCmd {
+        kind:       CMD_SHADOW,
+        flags:      cut_flag | DL_FLAG_RADII4,
+        x:          x,
+        y:          y,
+        w:          w,
+        h:          h,
+        p0:         mr,
+        p1:         blur,
+        rgba:       rgba,
+        text_start: start,
+        text_len:   16,
+    });
+    return GfxError.Ok;
+}
+
+fn dl_push_glass_radii(
+    dl:    DisplayList&,
+    x:     f32,
+    y:     f32,
+    w:     f32,
+    h:     f32,
+    radii: CornerRadii,
+    rgba:  u32,
+) -> GfxError {
+    let cr, mr = dl_clamp_radii(radii, w, h);
+    if dl_radii_is_uniform(cr) {
+        return dl_push_glass(dl, x, y, w, h, cr.tl, rgba);
+    }
+    let rerr = dl_reserve_sideband(dl, 16);
+    guard rerr == GfxError.Ok else { return rerr; }
+    let start = dl.text_buf.len as! u32;
+    dl_append_radii4(dl.text_buf, cr);
+    dl.cmds.push(DisplayCmd {
+        kind:       CMD_GLASS,
+        flags:      DL_FLAG_RADII4,
+        x:          x,
+        y:          y,
+        w:          w,
+        h:          h,
+        p0:         mr,
+        rgba:       rgba,
+        text_start: start,
+        text_len:   16,
+    });
+    return GfxError.Ok;
+}
+
+fn dl_push_rounded_clip(
+    dl:    DisplayList&,
+    x:     f32,
+    y:     f32,
+    w:     f32,
+    h:     f32,
+    radii: CornerRadii,
+) -> GfxError {
+    let cr, mr = dl_clamp_radii(radii, w, h);
+    if dl_radii_is_uniform(cr) {
+        return dl_push_clip(dl, x, y, w, h, cr.tl);
+    }
+    let cap_depth = if dl.limits.max_clip_depth < MAX_DISPLAY_CLIP_DEPTH {
+        dl.limits.max_clip_depth
+    } else {
+        MAX_DISPLAY_CLIP_DEPTH
+    };
+    guard dl.clip_depth < cap_depth else {
+        return GfxError.LimitExceeded;
+    }
+    let rerr = dl_reserve_sideband(dl, 16);
+    guard rerr == GfxError.Ok else { return rerr; }
+    let start = dl.text_buf.len as! u32;
+    dl_append_radii4(dl.text_buf, cr);
+    dl.cmds.push(DisplayCmd {
+        kind:       CMD_PUSH_CLIP,
+        flags:      DL_FLAG_RADII4,
+        x:          x,
+        y:          y,
+        w:          w,
+        h:          h,
+        p0:         mr,
+        text_start: start,
+        text_len:   16,
+    });
+    dl.clip_depth += 1;
+    return GfxError.Ok;
+}
+
+fn dl_gradient_flags(kind: GradientKind) -> u32 {
+    match kind {
+        Linear => { return 0; },
+        Radial => { return DL_FLAG_GRAD_RADIAL; },
+        RepeatingLinear => { return DL_FLAG_GRAD_REPEATING; },
+        RepeatingRadial => { return DL_FLAG_GRAD_RADIAL | DL_FLAG_GRAD_REPEATING; },
+    }
+}
+
+fn dl_gradient_stops_valid(stops: const GradientStop[:]) -> bool {
+    guard stops.len >= 2 && stops.len <= MAX_GRADIENT_STOPS else { return false; }
+    for i in 0..stops.len {
+        guard dl_is_finite_f32(stops[i].pos) else { return false; }
+    }
+    return true;
+}
+
+fn dl_append_gradient_stops(buf: u8[>..]&, stops: const GradientStop[:]) {
+    buf.push(stops.len as! u8);
+    buf.push(0);
+    buf.push(0);
+    buf.push(0);
+    for i in 0..stops.len {
+        binary::write_f32le(buf, stops[i].pos);
+        binary::write_u32le(buf, stops[i].rgba);
+    }
+}
+
+fn dl_push_gradient(
+    dl:        DisplayList&,
+    x:         f32,
+    y:         f32,
+    w:         f32,
+    h:         f32,
+    kind:      GradientKind,
+    angle_deg: f32,
+    radii:     CornerRadii,
+    stops:     const GradientStop[:],
+    opacity:   f32                = 1.0,
+    radial:    RadialGradientGeom = RadialGradientGeom { .. },
+) -> GfxError {
+    guard dl_gradient_stops_valid(stops) else { return GfxError.InvalidArg; }
+    guard dl_is_finite_f32(x) && dl_is_finite_f32(y) && dl_is_finite_f32(w) && dl_is_finite_f32(h)
+        && dl_is_finite_f32(angle_deg) && dl_is_finite_f32(opacity)
+    else {
+        return GfxError.InvalidArg;
+    }
+    let cr, mr = dl_clamp_radii(radii, w, h);
+    let uniform = dl_radii_is_uniform(cr);
+    var gflags = dl_gradient_flags(kind);
+    let use_rgeom = (gflags & DL_FLAG_GRAD_RADIAL) != 0 && radial.explicit;
+    if use_rgeom {
+        guard dl_is_finite_f32(radial.cx) && dl_is_finite_f32(radial.cy)
+            && dl_is_finite_f32(radial.rx) && dl_is_finite_f32(radial.ry)
+            && radial.rx > 0.0 && radial.ry > 0.0
+        else {
+            return GfxError.InvalidArg;
+        }
+        gflags |= DL_FLAG_GRAD_RADIAL_GEOM;
+    }
+    if !uniform { gflags |= DL_FLAG_RADII4; }
+
+    let fast_2stop = stops.len == 2
+        && dl_fabs_f32(stops[0].pos) <= 0.0001
+        && dl_fabs_f32(stops[1].pos - 1.0) <= 0.0001;
+    let extra: i64 = (if !uniform { 16 } else { 0 })
+        + (if use_rgeom { 16 } else { 0 })
+        + (if fast_2stop { 0 } else { 4 + stops.len * 8 });
+    let rerr = dl_reserve_sideband(dl, extra);
+    guard rerr == GfxError.Ok else { return rerr; }
+
+    let start = if extra > 0 { dl.text_buf.len as! u32 } else { 0 };
+    if !uniform { dl_append_radii4(dl.text_buf, cr); }
+    if use_rgeom {
+        binary::write_f32le(dl.text_buf, radial.cx);
+        binary::write_f32le(dl.text_buf, radial.cy);
+        binary::write_f32le(dl.text_buf, radial.rx);
+        binary::write_f32le(dl.text_buf, radial.ry);
+    }
+    var cmd_rgba: u32 = dl_scale_rgba_alpha(0xFFFFFFFF, opacity);
+    var cmd_res:  u32 = 0;
+    if fast_2stop {
+        cmd_rgba = dl_scale_rgba_alpha(stops[0].rgba, opacity);
+        cmd_res = dl_scale_rgba_alpha(stops[1].rgba, opacity);
+    } else {
+        dl_append_gradient_stops(dl.text_buf, stops);
+    }
+    dl.cmds.push(DisplayCmd {
+        kind:        CMD_GRADIENT,
+        flags:       gflags,
+        x:           x,
+        y:           y,
+        w:           w,
+        h:           h,
+        p0:          if uniform { cr.tl } else { mr },
+        p1:          angle_deg,
+        rgba:        cmd_rgba,
+        resource_id: cmd_res,
+        text_start:  start,
+        text_len:    extra as! u32,
+    });
+    return GfxError.Ok;
+}
+
+fn dl_push_inset_shadow(
+    dl:     DisplayList&,
+    x:      f32,
+    y:      f32,
+    w:      f32,
+    h:      f32,
+    radii:  CornerRadii,
+    ox:     f32,
+    oy:     f32,
+    blur:   f32,
+    spread: f32,
+    rgba:   u32,
+) -> GfxError {
+    guard dl_is_finite_f32(x) && dl_is_finite_f32(y) && dl_is_finite_f32(w) && dl_is_finite_f32(h)
+        && dl_is_finite_f32(ox) && dl_is_finite_f32(oy) && dl_is_finite_f32(blur)
+        && dl_is_finite_f32(spread)
+    else {
+        return GfxError.InvalidArg;
+    }
+    let cr, mr = dl_clamp_radii(radii, w, h);
+    let uniform = dl_radii_is_uniform(cr);
+    let need_geom = ox != 0.0 || oy != 0.0 || spread != 0.0;
+    let extra: i64 = (if !uniform { 16 } else { 0 }) + (if need_geom { 12 } else { 0 });
+    let rerr = dl_reserve_sideband(dl, extra);
+    guard rerr == GfxError.Ok else { return rerr; }
+
+    let start = if extra > 0 { dl.text_buf.len as! u32 } else { 0 };
+    if !uniform { dl_append_radii4(dl.text_buf, cr); }
+    if need_geom {
+        binary::write_f32le(dl.text_buf, ox);
+        binary::write_f32le(dl.text_buf, oy);
+        binary::write_f32le(dl.text_buf, spread);
+    }
+    dl.cmds.push(DisplayCmd {
+        kind:       CMD_INSET_SHADOW,
+        flags:      if !uniform { DL_FLAG_RADII4 } else { 0 },
+        x:          x,
+        y:          y,
+        w:          w,
+        h:          h,
+        p0:         if uniform { cr.tl } else { mr },
+        p1:         if blur > 0.0 { blur } else { 0.0 },
+        rgba:       rgba,
+        text_start: start,
+        text_len:   extra as! u32,
+    });
+    return GfxError.Ok;
+}
+
+fn dl_push_transform(dl: DisplayList&, m: Transform2D) -> GfxError {
+    guard dl_is_finite_f32(m.a) && dl_is_finite_f32(m.b) && dl_is_finite_f32(m.c)
+        && dl_is_finite_f32(m.d) && dl_is_finite_f32(m.tx) && dl_is_finite_f32(m.ty)
+    else {
+        return GfxError.InvalidArg;
+    }
+    let cap_depth = if dl.limits.max_transform_depth < MAX_DISPLAY_TRANSFORM_DEPTH {
+        dl.limits.max_transform_depth
+    } else {
+        MAX_DISPLAY_TRANSFORM_DEPTH
+    };
+    guard dl.transform_depth < cap_depth else { return GfxError.LimitExceeded; }
+    let err = dl_push_cmd(dl, DisplayCmd {
+        kind: CMD_PUSH_TRANSFORM,
+        x:    m.a,
+        y:    m.b,
+        w:    m.c,
+        h:    m.d,
+        p0:   m.tx,
+        p1:   m.ty,
+    });
+    guard err == GfxError.Ok else { return err; }
+    dl.transform_depth += 1;
+    return GfxError.Ok;
+}
+
+fn dl_pop_transform(dl: DisplayList&) -> GfxError {
+    if dl.transform_depth == 0 { return GfxError.Ok; }
+    let err = dl_push_cmd(dl, DisplayCmd { kind: CMD_POP_TRANSFORM });
+    guard err == GfxError.Ok else { return err; }
+    dl.transform_depth -= 1;
+    return GfxError.Ok;
+}
+
+fn dl_balance_transforms(dl: DisplayList&) -> GfxError {
+    while dl.transform_depth > 0 {
+        let err = dl_pop_transform(dl);
+        guard err == GfxError.Ok else { return err; }
+    }
+    return GfxError.Ok;
+}
+
+fn dl_push_layer(
+    dl:      DisplayList&,
+    x:       f32,
+    y:       f32,
+    w:       f32,
+    h:       f32,
+    opacity: f32         = 1.0,
+    mode:    u32         = LAYER_MODE_OPACITY,
+    param:   f32         = 0.0,
+    rgba:    u32         = 0xFFFFFFFF,
+    radii:   CornerRadii = CornerRadii { .. },
+) -> GfxError {
+    guard dl_is_finite_f32(x) && dl_is_finite_f32(y) && dl_is_finite_f32(w) && dl_is_finite_f32(h)
+        && dl_is_finite_f32(opacity) && dl_is_finite_f32(param)
+    else {
+        return GfxError.InvalidArg;
+    }
+    let cap_depth = if dl.limits.max_layer_depth < MAX_DISPLAY_LAYER_DEPTH {
+        dl.limits.max_layer_depth
+    } else {
+        MAX_DISPLAY_LAYER_DEPTH
+    };
+    guard dl.layer_depth < cap_depth else { return GfxError.LimitExceeded; }
+    let cr, mr = dl_clamp_radii(radii, w, h);
+    let has_r = mr > 0.0;
+    let extra: i64 = if has_r { 16 } else { 0 };
+    let rerr = dl_reserve_sideband(dl, extra);
+    guard rerr == GfxError.Ok else { return rerr; }
+
+    let start = if has_r { dl.text_buf.len as! u32 } else { 0 };
+    if has_r { dl_append_radii4(dl.text_buf, cr); }
+    var op = opacity;
+    if op < 0.0 { op = 0.0; }
+    if op > 1.0 { op = 1.0; }
+    let lflags: u32 = ((mode & 0xFF) << 8) | (if has_r { DL_FLAG_RADII4 } else { 0 });
+    dl.cmds.push(DisplayCmd {
+        kind:       CMD_PUSH_LAYER,
+        flags:      lflags,
+        x:          x,
+        y:          y,
+        w:          w,
+        h:          h,
+        p0:         op,
+        p1:         param,
+        rgba:       rgba,
+        text_start: start,
+        text_len:   extra as! u32,
+    });
+    dl.layer_depth += 1;
+    return GfxError.Ok;
+}
+
+fn dl_pop_layer(dl: DisplayList&) -> GfxError {
+    if dl.layer_depth == 0 { return GfxError.Ok; }
+    let err = dl_push_cmd(dl, DisplayCmd { kind: CMD_POP_LAYER });
+    guard err == GfxError.Ok else { return err; }
+    dl.layer_depth -= 1;
+    return GfxError.Ok;
+}
+
+fn dl_balance_layers(dl: DisplayList&) -> GfxError {
+    while dl.layer_depth > 0 {
+        let err = dl_pop_layer(dl);
+        guard err == GfxError.Ok else { return err; }
+    }
+    return GfxError.Ok;
+}
+
+fn dl_push_image_subrect(
+    dl:        DisplayList&,
+    tex_id:    u32,
+    x:         f32,
+    y:         f32,
+    w:         f32,
+    h:         f32,
+    uv:        UvRect,
+    tint_rgba: u32 = 0xFFFFFFFF,
+) -> GfxError {
+    guard dl_is_finite_f32(x) && dl_is_finite_f32(y) && dl_is_finite_f32(w) && dl_is_finite_f32(h)
+        && dl_is_finite_f32(uv.u0) && dl_is_finite_f32(uv.v0)
+        && dl_is_finite_f32(uv.u1) && dl_is_finite_f32(uv.v1)
+        && uv.u0 >= 0.0 && uv.u1 <= 1.0 && uv.u0 < uv.u1
+        && uv.v0 >= 0.0 && uv.v1 <= 1.0 && uv.v0 < uv.v1
+    else {
+        return GfxError.InvalidArg;
+    }
+    let rerr = dl_reserve_sideband(dl, 16);
+    guard rerr == GfxError.Ok else { return rerr; }
+    let start = dl.text_buf.len as! u32;
+    binary::write_f32le(dl.text_buf, uv.u0);
+    binary::write_f32le(dl.text_buf, uv.v0);
+    binary::write_f32le(dl.text_buf, uv.u1);
+    binary::write_f32le(dl.text_buf, uv.v1);
+    dl.cmds.push(DisplayCmd {
+        kind:        CMD_IMAGE_SUBRECT,
+        x:           x,
+        y:           y,
+        w:           w,
+        h:           h,
+        rgba:        tint_rgba,
+        resource_id: tex_id,
+        text_start:  start,
+        text_len:    16,
+    });
     return GfxError.Ok;
 }
 
