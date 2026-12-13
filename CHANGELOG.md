@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.0](https://github.com/Lemon4ksan/goose-raven/compare/v0.2.0...v0.3.0) (2026-12-13)
+
+
+### Features
+
+* **compositor:** add v0.3.0 compositor primitives, SPIR-V UV shader, and window_scale ([#4](https://github.com/Lemon4ksan/goose-raven/issues/4)) ([e514577](https://github.com/Lemon4ksan/goose-raven/commit/e5145774eb0c750daaf5f76749a78e656edccaf8))
+
 ## [0.2.0](https://github.com/Lemon4ksan/goose-raven/compare/v0.1.0...v0.2.0) (2026-12-09)
 
 
