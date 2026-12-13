@@ -123,6 +123,7 @@ extern fn native_raven_clipboard_get(dst: u8[:]) -> i32 = "goose_raven_clipboard
 extern fn native_raven_set_window_title(handle: u32, title: const u8[:]) = "goose_raven_set_window_title";
 extern fn native_raven_set_window_clear_color(handle: u32, rgba: u32) = "goose_raven_set_window_clear_color";
 extern fn native_raven_window_size(handle: u32, out_w: i32&, out_h: i32&) -> i32 = "goose_raven_window_size";
+extern fn native_raven_window_scale(handle: u32) -> f32 = "goose_raven_window_scale";
 extern fn native_raven_canvas_rect(
     handle: u32,
     out_x:  f32&,
@@ -316,6 +317,10 @@ fn window_size(win: GfxWindow) -> i32, i32, bool {
     var h: i32 = 0;
     let ok = native_raven_window_size(win.handle, w, h) != 0;
     return w, h, ok;
+}
+
+fn window_scale(win: GfxWindow) -> f32 {
+    return native_raven_window_scale(win.handle);
 }
 
 fn canvas_rect(win: GfxWindow) -> f32, f32, f32, f32, bool {

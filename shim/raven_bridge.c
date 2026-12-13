@@ -41,6 +41,8 @@
 #include <Raven.h>
 #endif
 
+#include "raven_shaders_spv.h"
+
 // ============================================================================
 // Goose <-> C ABI types (zero-padding layouts verified by _Static_assert)
 // ============================================================================
@@ -109,16 +111,41 @@ _Static_assert(offsetof(GrGfxEvent, clicks_or_flags) == 36, "GrGfxEvent.clicks_o
 
 // DisplayCmd kinds matching display_list.goose.
 enum {
-    GR_CMD_RECT         = 1,
-    GR_CMD_RECT_OUTLINE = 2,
-    GR_CMD_SHADOW       = 3,
-    GR_CMD_LINE         = 4,
-    GR_CMD_CIRCLE       = 5,
-    GR_CMD_TEXT         = 6,
-    GR_CMD_IMAGE        = 7,
-    GR_CMD_GLASS        = 8,
-    GR_CMD_PUSH_CLIP    = 9,
-    GR_CMD_POP_CLIP     = 10
+    GR_CMD_RECT           = 1,
+    GR_CMD_RECT_OUTLINE   = 2,
+    GR_CMD_SHADOW         = 3,
+    GR_CMD_LINE           = 4,
+    GR_CMD_CIRCLE         = 5,
+    GR_CMD_TEXT           = 6,
+    GR_CMD_IMAGE          = 7,
+    GR_CMD_GLASS          = 8,
+    GR_CMD_PUSH_CLIP      = 9,
+    GR_CMD_POP_CLIP       = 10,
+    GR_CMD_PUSH_TRANSFORM = 11,
+    GR_CMD_POP_TRANSFORM  = 12,
+    GR_CMD_PUSH_LAYER     = 13,
+    GR_CMD_POP_LAYER      = 14,
+    GR_CMD_GRADIENT       = 15,
+    GR_CMD_INSET_SHADOW   = 16,
+    GR_CMD_IMAGE_SUBRECT  = 17
+};
+
+enum {
+    GR_DL_FLAG_FIXED            = 1u,
+    GR_DL_FLAG_RADII4           = 2u,
+    GR_DL_FLAG_GRAD_RADIAL      = 4u,
+    GR_DL_FLAG_GRAD_REPEATING   = 8u,
+    GR_DL_FLAG_GRAD_RADIAL_GEOM = 16u,
+    GR_DL_FLAG_SHADOW_CUTOUT    = 4u,
+    GR_DL_FLAG_LAYER_MODE_MASK  = 0xFF00u
+};
+
+enum {
+    GR_LAYER_MODE_OPACITY      = 0u,
+    GR_LAYER_MODE_BLUR         = 1u,
+    GR_LAYER_MODE_COLOR_MATRIX = 2u,
+    GR_LAYER_MODE_BACKDROP     = 3u,
+    GR_LAYER_MODE_FILTER_CHAIN = 4u
 };
 
 // GfxError codes matching raven.goose.
@@ -259,10 +286,23 @@ typedef struct {
     int       transparent;
 } GrRNativeWindow;
 
+typedef struct {
+    float color[4];
+    float color2[4];
+    float params[4];
+    float radius;
+    GrRid texture;
+    int   animate;
+    int   pointer;
+    float hover;
+    float press;
+} GrRShaderLook;
+
 #ifdef GOOSE_RAVEN_ABI_CHECK
 typedef RInitDesc             RavenInitDescArg;
 typedef REvent                RavenEventArg;
 typedef RNativeWindow         RavenNativeWindowArg;
+typedef RShaderLook           RavenShaderLookArg;
 typedef RBackend              RavenBackendArg;
 typedef RWidgetType           RavenWidgetTypeArg;
 typedef RFontStyle            RavenFontStyleArg;
@@ -284,6 +324,7 @@ typedef RMeasureCallback      RavenMeasureCb;
 typedef GrRInitDesc        RavenInitDescArg;
 typedef GrREvent           RavenEventArg;
 typedef GrRNativeWindow    RavenNativeWindowArg;
+typedef GrRShaderLook      RavenShaderLookArg;
 typedef int                   RavenBackendArg;
 typedef int                   RavenWidgetTypeArg;
 typedef int                   RavenFontStyleArg;
@@ -357,7 +398,7 @@ typedef struct {
     void        (*Rwidget_set_event_callback)(GrRid widget, RavenWidgetEventCb cb, void *user_data);
     void        (*Rwidget_set_destroy_callback)(GrRid widget, RavenWidgetDestroyCb cb, void *user_data);
 
-    // Custom Draw (12)
+    // Custom Draw & Shaders (19)
     void        (*Rcustom_set_paint_callback)(GrRid widget, RavenPaintCb cb, void *user_data);
     void        (*Rcustom_set_measure_callback)(GrRid widget, RavenMeasureCb cb, void *user_data);
     void        (*Rdraw_rect)(GrRPainter *p, float x, float y, float w, float h, float r_rad, float r, float g, float b, float a);
@@ -365,11 +406,18 @@ typedef struct {
     void        (*Rdraw_shadow)(GrRPainter *p, float x, float y, float w, float h, float r_rad, float blur, float r, float g, float b, float a);
     void        (*Rdraw_circle)(GrRPainter *p, float cx, float cy, float radius, float r, float g, float b, float a);
     void        (*Rdraw_line)(GrRPainter *p, float x0, float y0, float x1, float y1, float thick, float r, float g, float b, float a);
+    void        (*Rdraw_curve)(GrRPainter *p, float x0, float y0, float cx0, float cy0, float cx1, float cy1, float x1, float y1, float thick, float r, float g, float b, float a);
+    void        (*Rdraw_triangle)(GrRPainter *p, float x0, float y0, float x1, float y1, float x2, float y2, float r, float g, float b, float a);
     void        (*Rdraw_image)(GrRPainter *p, GrRid tex, float x, float y, float w, float h, float r, float g, float b, float a);
     void        (*Rdraw_text)(GrRPainter *p, GrRid font, float size, float x, float y, const char *text, float r, float g, float b, float a);
     void        (*Rdraw_glass)(GrRPainter *p, float x, float y, float w, float h, float r_rad, float r, float g, float b, float a);
     void        (*Rdraw_push_clip_rect)(GrRPainter *p, float x, float y, float w, float h);
     void        (*Rdraw_pop_clip_rect)(GrRPainter *p);
+    GrRid       (*Rshader_create)(const void *spirv, size_t size, GrRuint flags);
+    void        (*Rshader_destroy)(GrRid shader);
+    int         (*Rshader_is_valid)(GrRid shader);
+    void        (*Rshader_look_init)(RavenShaderLookArg *look);
+    void        (*Rdraw_shader)(GrRPainter *p, GrRid shader, float x, float y, float w, float h, const RavenShaderLookArg *look);
 
     // Fonts & Textures (16)
     GrRid    (*Rfont_create)(const char *data, size_t data_size);
@@ -444,6 +492,11 @@ _Static_assert(sizeof(GrREvent) == sizeof(REvent), "REvent size mismatch");
 _Static_assert(offsetof(GrREvent, local_x) == offsetof(REvent, local_x), "REvent.local_x offset");
 _Static_assert(offsetof(GrREvent, wheel_x) == offsetof(REvent, wheel_x), "REvent.wheel_x offset");
 _Static_assert(offsetof(GrREvent, codepoint) == offsetof(REvent, codepoint), "REvent.codepoint offset");
+_Static_assert(sizeof(GrRShaderLook) == sizeof(RShaderLook), "RShaderLook size mismatch");
+_Static_assert(offsetof(GrRShaderLook, params) == offsetof(RShaderLook, params), "RShaderLook.params offset");
+_Static_assert(offsetof(GrRShaderLook, radius) == offsetof(RShaderLook, radius), "RShaderLook.radius offset");
+_Static_assert(offsetof(GrRShaderLook, texture) == offsetof(RShaderLook, texture), "RShaderLook.texture offset");
+_Static_assert(offsetof(GrRShaderLook, press) == offsetof(RShaderLook, press), "RShaderLook.press offset");
 
 static void gr_verify_raven_abi_signatures(GrRavenApi *a) {
     a->Rinit_ex = Rinit_ex;
@@ -499,11 +552,18 @@ static void gr_verify_raven_abi_signatures(GrRavenApi *a) {
     a->Rdraw_shadow = Rdraw_shadow;
     a->Rdraw_circle = Rdraw_circle;
     a->Rdraw_line = Rdraw_line;
+    a->Rdraw_curve = Rdraw_curve;
+    a->Rdraw_triangle = Rdraw_triangle;
     a->Rdraw_image = Rdraw_image;
     a->Rdraw_text = Rdraw_text;
     a->Rdraw_glass = Rdraw_glass;
     a->Rdraw_push_clip_rect = Rdraw_push_clip_rect;
     a->Rdraw_pop_clip_rect = Rdraw_pop_clip_rect;
+    a->Rshader_create = Rshader_create;
+    a->Rshader_destroy = Rshader_destroy;
+    a->Rshader_is_valid = Rshader_is_valid;
+    a->Rshader_look_init = Rshader_look_init;
+    a->Rdraw_shader = Rdraw_shader;
     a->Rfont_create = Rfont_create;
     a->Rfont_create_from_file = Rfont_create_from_file;
     a->Rfont_destroy = Rfont_destroy;
@@ -539,19 +599,26 @@ static void gr_verify_raven_abi_signatures(GrRavenApi *a) {
 #define GR_TIMER_RING_CAP     256
 #define GR_ERROR_RING_CAP     64
 #define GR_ERROR_DETAIL_MAX   256
-#define GR_MAX_CLIP_DEPTH     64
-#define GR_MAX_CSTR_BYTES     65536
-#define GR_MAX_PATH_BYTES     4096
-#define GR_MAX_RGBA_BYTES     (64u * 1024u * 1024u)
-#define GR_HANDLE_NONE        0xFFFFFFFFu
-#define GR_SRC_TEX_SLOTS      256
-#define GR_SRC_TEX_MAX_SINGLE (16u * 1024u * 1024u)
-#define GR_SRC_TEX_MAX_TOTAL  (64u * 1024u * 1024u)
-#define GR_MASK_CACHE_SLOTS   256
-#define GR_SHADOW_CACHE_SLOTS 64
-#define GR_SHADOW_MAX_DIM     256
-#define GR_DEFERRED_TEX_CAP   512
-#define GR_MAX_AFFECT_CLIPS   4
+#define GR_MAX_CLIP_DEPTH       64
+#define GR_MAX_TRANSFORM_DEPTH  32
+#define GR_MAX_LAYER_DEPTH      16
+#define GR_MAX_GRADIENT_STOPS   8
+#define GR_MAX_CSTR_BYTES       65536
+#define GR_MAX_PATH_BYTES       4096
+#define GR_MAX_RGBA_BYTES       (64u * 1024u * 1024u)
+#define GR_HANDLE_NONE          0xFFFFFFFFu
+#define GR_SRC_TEX_SLOTS        256
+#define GR_SRC_TEX_MAX_SINGLE   (16u * 1024u * 1024u)
+#define GR_SRC_TEX_MAX_TOTAL    (64u * 1024u * 1024u)
+#define GR_MASK_CACHE_SLOTS     256
+#define GR_SHADOW_CACHE_SLOTS   64
+#define GR_SHADOW_MAX_DIM       384
+#define GR_GRAD_CACHE_SLOTS     64
+#define GR_GRAD_MAX_DIM         512
+#define GR_LAYER_CACHE_SLOTS    32
+#define GR_LAYER_MAX_DIM        512
+#define GR_DEFERRED_TEX_CAP     512
+#define GR_MAX_AFFECT_CLIPS     4
 
 typedef struct {
     GrRid tex_id;
@@ -569,8 +636,9 @@ typedef struct {
     uint32_t src_gen;
     int32_t  q_iw;
     int32_t  q_ih;
+    int32_t  q_uv[4];
     int      clip_count;
-    int32_t  q_clips[GR_MAX_AFFECT_CLIPS][5];
+    int32_t  q_clips[GR_MAX_AFFECT_CLIPS][8];
     GrRid masked_tex;
     uint64_t last_use;
     uint64_t last_frame;
@@ -580,13 +648,34 @@ typedef struct {
     int      active;
     int32_t  q_w;
     int32_t  q_h;
-    int32_t  q_r;
+    int32_t  q_r[4];
     int32_t  q_blur;
     int32_t  pad_px;
+    int      is_inset;
+    int      cutout;
+    int32_t  q_ox;
+    int32_t  q_oy;
+    int32_t  q_spread;
     GrRid    tex;
     uint64_t last_use;
     uint64_t last_frame;
 } GrShadowEntry;
+
+typedef struct {
+    int      active;
+    uint64_t hash;
+    GrRid    tex;
+    uint64_t last_use;
+    uint64_t last_frame;
+} GrGradEntry;
+
+typedef struct {
+    int      active;
+    uint64_t hash;
+    GrRid    tex;
+    uint64_t last_use;
+    uint64_t last_frame;
+} GrLayerEntry;
 
 typedef struct {
     GrRid tex_id;
@@ -598,7 +687,8 @@ typedef struct {
     float y;
     float w;
     float h;
-    float radius;
+    float radii[4];
+    int   has_radius;
 } GrClipEntry;
 
 typedef struct {
@@ -659,10 +749,15 @@ static struct {
     size_t           src_tex_bytes;
     GrMaskEntry   mask_cache[GR_MASK_CACHE_SLOTS];
     GrShadowEntry shadow_cache[GR_SHADOW_CACHE_SLOTS];
+    GrGradEntry   grad_cache[GR_GRAD_CACHE_SLOTS];
+    GrLayerEntry  layer_cache[GR_LAYER_CACHE_SLOTS];
     GrDeferredTex deferred_tex[GR_DEFERRED_TEX_CAP];
     int              deferred_tex_count;
     uint64_t         cache_tick;
     uint64_t         paint_frame_seq;
+    int              use_vulkan_shaders;
+    int              shader_image_uv_tried;
+    GrRid            shader_image_uv;
 } g_gfx;
 
 // Monotonic library generation counter for shim/raven_raw_gen.c symbol caching.
@@ -986,11 +1081,18 @@ static int resolve_all_symbols(void) {
     LOAD_SYM(Rdraw_shadow);
     LOAD_SYM(Rdraw_circle);
     LOAD_SYM(Rdraw_line);
+    LOAD_SYM(Rdraw_curve);
+    LOAD_SYM(Rdraw_triangle);
     LOAD_SYM(Rdraw_image);
     LOAD_SYM(Rdraw_text);
     LOAD_SYM(Rdraw_glass);
     LOAD_SYM(Rdraw_push_clip_rect);
     LOAD_SYM(Rdraw_pop_clip_rect);
+    LOAD_SYM(Rshader_create);
+    LOAD_SYM(Rshader_destroy);
+    LOAD_SYM(Rshader_is_valid);
+    LOAD_SYM(Rshader_look_init);
+    LOAD_SYM(Rdraw_shader);
 
     LOAD_SYM(Rfont_create);
     LOAD_SYM(Rfont_create_from_file);
@@ -1345,11 +1447,14 @@ static float gr_fabsf(float x) {
 }
 
 static float gr_sqrtf(float x) {
-    if (x <= 0.0f) {
+    if (!(x > 0.0f)) {
         return 0.0f;
     }
     uint32_t bits = 0;
     memcpy(&bits, &x, sizeof(bits));
+    if ((bits & 0x7F800000u) == 0x7F800000u) {
+        return 0.0f;
+    }
     bits = 0x1fbd1df5u + (bits >> 1);
     float y = 0.0f;
     memcpy(&y, &bits, sizeof(y));
@@ -1360,6 +1465,7 @@ static float gr_sqrtf(float x) {
 }
 
 static int32_t gr_q_halfpx(float v) {
+    if (v != v) { return 0; }
     float s = v * 2.0f;
     if (s > 1000000.0f) { return 1000000; }
     if (s < -1000000.0f) { return -1000000; }
@@ -1567,6 +1673,23 @@ static void tex_cache_shutdown(void) {
         }
         memset(&g_gfx.shadow_cache[i], 0, sizeof(g_gfx.shadow_cache[i]));
     }
+    for (int i = 0; i < GR_GRAD_CACHE_SLOTS; i++) {
+        if (g_gfx.grad_cache[i].active && rid_valid(g_gfx.grad_cache[i].tex)) {
+            g_gfx.api.Rtexture_destroy(g_gfx.grad_cache[i].tex);
+        }
+        memset(&g_gfx.grad_cache[i], 0, sizeof(g_gfx.grad_cache[i]));
+    }
+    for (int i = 0; i < GR_LAYER_CACHE_SLOTS; i++) {
+        if (g_gfx.layer_cache[i].active && rid_valid(g_gfx.layer_cache[i].tex)) {
+            g_gfx.api.Rtexture_destroy(g_gfx.layer_cache[i].tex);
+        }
+        memset(&g_gfx.layer_cache[i], 0, sizeof(g_gfx.layer_cache[i]));
+    }
+    if (rid_valid(g_gfx.shader_image_uv)) {
+        g_gfx.api.Rshader_destroy(g_gfx.shader_image_uv);
+        g_gfx.shader_image_uv = GR_R_INVALID_ID;
+    }
+    g_gfx.shader_image_uv_tried = 0;
     for (int i = 0; i < GR_SRC_TEX_SLOTS; i++) {
         if (g_gfx.src_tex[i].rgba) {
             free(g_gfx.src_tex[i].rgba);
@@ -1638,219 +1761,6 @@ static void sample_rgba_bilinear(
     out[3] = (uint8_t)aval;
 }
 
-static GrRid resolve_rounded_clipped_image(
-    GrRid              tex_id,
-    float                 ix,
-    float                 iy,
-    float                 iw,
-    float                 ih,
-    const GrClipEntry *clips,
-    int                   clip_depth
-) {
-    if (iw <= 0.0f || ih <= 0.0f) {
-        return GR_R_INVALID_ID;
-    }
-
-    float rel[GR_MAX_AFFECT_CLIPS][5];
-    int32_t q_clips[GR_MAX_AFFECT_CLIPS][5];
-    int affect_count = 0;
-
-    for (int i = 0; i < clip_depth; i++) {
-        float cr = clips[i].radius;
-        if (cr <= 0.25f) {
-            continue;
-        }
-        float rx = clips[i].x - ix;
-        float ry = clips[i].y - iy;
-        float rw = clips[i].w;
-        float rh = clips[i].h;
-        // Skip rounded clip if the image lies completely inside either non-corner band.
-        if ((rx + cr <= 0.0f && rx + rw - cr >= iw)
-            || (ry + cr <= 0.0f && ry + rh - cr >= ih))
-        {
-            continue;
-        }
-        if (affect_count < GR_MAX_AFFECT_CLIPS) {
-            rel[affect_count][0] = rx;
-            rel[affect_count][1] = ry;
-            rel[affect_count][2] = rw;
-            rel[affect_count][3] = rh;
-            rel[affect_count][4] = cr;
-            q_clips[affect_count][0] = gr_q_halfpx(rx);
-            q_clips[affect_count][1] = gr_q_halfpx(ry);
-            q_clips[affect_count][2] = gr_q_halfpx(rw);
-            q_clips[affect_count][3] = gr_q_halfpx(rh);
-            q_clips[affect_count][4] = gr_q_halfpx(cr);
-            affect_count++;
-        }
-    }
-
-    if (affect_count == 0) {
-        return tex_id;
-    }
-
-    GrTexSource *src = tex_src_find(tex_id);
-    if (!src) {
-        return tex_id;
-    }
-
-    int32_t q_iw = gr_q_halfpx(iw);
-    int32_t q_ih = gr_q_halfpx(ih);
-
-    for (int i = 0; i < GR_MASK_CACHE_SLOTS; i++) {
-        GrMaskEntry *e = &g_gfx.mask_cache[i];
-        if (!e->active || e->src_tex != tex_id || e->src_gen != src->gen
-            || e->q_iw != q_iw || e->q_ih != q_ih || e->clip_count != affect_count)
-        {
-            continue;
-        }
-        int match = 1;
-        for (int k = 0; k < affect_count; k++) {
-            if (memcmp(e->q_clips[k], q_clips[k], sizeof(q_clips[k])) != 0) {
-                match = 0;
-                break;
-            }
-        }
-        if (match) {
-            e->last_use = ++g_gfx.cache_tick;
-            e->last_frame = g_gfx.paint_frame_seq;
-            return e->masked_tex;
-        }
-    }
-
-    int slot_idx = -1;
-    uint64_t oldest = UINT64_MAX;
-    for (int i = 0; i < GR_MASK_CACHE_SLOTS; i++) {
-        if (!g_gfx.mask_cache[i].active) {
-            slot_idx = i;
-            break;
-        }
-        // Never evict a texture already referenced in the current paint pass.
-        if (g_gfx.mask_cache[i].last_frame < g_gfx.paint_frame_seq
-            && g_gfx.mask_cache[i].last_use < oldest)
-        {
-            oldest = g_gfx.mask_cache[i].last_use;
-            slot_idx = i;
-        }
-    }
-    if (slot_idx < 0 && !deferred_tex_has_capacity()) {
-        // Both cache and deferred retirement queue are saturated with current-frame
-        // textures: fall back to the unmasked source texture without allocating.
-        return tex_id;
-    }
-
-    int target_w = (int)(iw * 2.0f + 0.5f);
-    int target_h = (int)(ih * 2.0f + 0.5f);
-    if (target_w < 16) { target_w = 16; }
-    if (target_h < 16) { target_h = 16; }
-    if (target_w > 1024) { target_w = 1024; }
-    if (target_h > 1024) { target_h = 1024; }
-
-    int out_w = (src->w >= target_w && src->w <= 512) ? (int)src->w : target_w;
-    int out_h = (src->h >= target_h && src->h <= 512) ? (int)src->h : target_h;
-    size_t dst_bytes = (size_t)out_w * (size_t)out_h * 4u;
-    uint8_t *dst = (uint8_t *)malloc(dst_bytes);
-    if (!dst) {
-        return tex_id;
-    }
-
-    int same_size = (out_w == (int)src->w && out_h == (int)src->h);
-    float inv_ow = 1.0f / (float)out_w;
-    float inv_oh = 1.0f / (float)out_h;
-
-    for (int py = 0; py < out_h; py++) {
-        float v = ((float)py + 0.5f) * inv_oh;
-        float ly = v * ih;
-        uint8_t *row_dst = dst + (size_t)py * (size_t)out_w * 4u;
-        const uint8_t *row_src = same_size ? (src->rgba + (size_t)py * (size_t)out_w * 4u) : NULL;
-
-        for (int px = 0; px < out_w; px++) {
-            float u = ((float)px + 0.5f) * inv_ow;
-            float lx = u * iw;
-
-            float cov = 1.0f;
-            for (int k = 0; k < affect_count; k++) {
-                float hw = rel[k][2] * 0.5f;
-                float hh = rel[k][3] * 0.5f;
-                float rr = rel[k][4];
-                float dx = gr_fabsf(lx - (rel[k][0] + hw)) - (hw - rr);
-                float dy = gr_fabsf(ly - (rel[k][1] + hh)) - (hh - rr);
-                float sd = 0.0f;
-                if (dx > 0.0f && dy > 0.0f) {
-                    sd = gr_sqrtf(dx * dx + dy * dy) - rr;
-                } else {
-                    sd = ((dx > dy) ? dx : dy) - rr;
-                }
-                float c = 0.5f - sd;
-                if (c <= 0.0f) {
-                    cov = 0.0f;
-                    break;
-                }
-                if (c < 1.0f) {
-                    cov *= c;
-                }
-            }
-
-            uint8_t rgba_px[4];
-            if (same_size) {
-                const uint8_t *sp = row_src + (size_t)px * 4u;
-                rgba_px[0] = sp[0];
-                rgba_px[1] = sp[1];
-                rgba_px[2] = sp[2];
-                rgba_px[3] = sp[3];
-            } else {
-                sample_rgba_bilinear(src->rgba, (int)src->w, (int)src->h, u, v, rgba_px);
-            }
-
-            if (cov < 1.0f) {
-                float na = (float)rgba_px[3] * cov + 0.5f;
-                if (na < 0.0f) { na = 0.0f; }
-                if (na > 255.0f) { na = 255.0f; }
-                rgba_px[3] = (uint8_t)na;
-            }
-
-            uint8_t *dp = row_dst + (size_t)px * 4u;
-            dp[0] = rgba_px[0];
-            dp[1] = rgba_px[1];
-            dp[2] = rgba_px[2];
-            dp[3] = rgba_px[3];
-        }
-    }
-
-    GrRid masked = g_gfx.api.Rtexture_create_from_pixels(dst, out_w, out_h);
-    free(dst);
-    if (!rid_valid(masked)) {
-        return tex_id;
-    }
-
-    if (slot_idx >= 0) {
-        GrMaskEntry *e = &g_gfx.mask_cache[slot_idx];
-        if (e->active && rid_valid(e->masked_tex)) {
-            (void)deferred_tex_enqueue(e->masked_tex);
-        }
-        e->active = 1;
-        e->src_tex = tex_id;
-        e->src_gen = src->gen;
-        e->q_iw = q_iw;
-        e->q_ih = q_ih;
-        e->clip_count = affect_count;
-        for (int k = 0; k < affect_count; k++) {
-            memcpy(e->q_clips[k], q_clips[k], sizeof(q_clips[k]));
-        }
-        e->masked_tex = masked;
-        e->last_use = ++g_gfx.cache_tick;
-        e->last_frame = g_gfx.paint_frame_seq;
-    } else {
-        // All cache slots are active in this single frame: draw `masked` now
-        // and retire it safely once subsequent frames complete; fall back to
-        // `tex_id` if retirement cannot be deferred without destroying `masked`.
-        if (!deferred_tex_enqueue(masked)) {
-            return tex_id;
-        }
-    }
-    return masked;
-}
-
 static float gr_erf_approx(float x) {
     float s = (x < 0.0f) ? -1.0f : 1.0f;
     float t = gr_fabsf(x);
@@ -1863,295 +1773,14 @@ static float gr_erf_approx(float x) {
     return s * (1.0f - 1.0f / p4);
 }
 
-static float shadow_erf_box_1d(float p, float half_ext, float inv_s2) {
-    float a = gr_erf_approx((p + half_ext) * inv_s2);
-    float b = gr_erf_approx((p - half_ext) * inv_s2);
-    float v = 0.5f * (a - b);
-    if (v < 0.0f) { return 0.0f; }
-    if (v > 1.0f) { return 1.0f; }
-    return v;
-}
-
-static float shadow_rounded_alpha(
-    float lx,
-    float ly,
-    float hw,
-    float hh,
-    float rr,
-    float sigma,
-    float inv_s2
-) {
-    if (rr < 0.5f) {
-        return shadow_erf_box_1d(lx, hw, inv_s2) * shadow_erf_box_1d(ly, hh, inv_s2);
-    }
-    float span = 2.5f * sigma;
-    float y_lo = ly - span;
-    float y_hi = ly + span;
-    if (y_lo < -hh) { y_lo = -hh; }
-    if (y_hi > hh) { y_hi = hh; }
-    if (y_hi <= y_lo) {
-        return 0.0f;
-    }
-    const int kSlices = 8;
-    float dy = (y_hi - y_lo) / (float)kSlices;
-    float inner_h = hh - rr;
-    float inner_w = hw - rr;
-    if (inner_h < 0.0f) { inner_h = 0.0f; }
-    if (inner_w < 0.0f) { inner_w = 0.0f; }
-    float sum = 0.0f;
-    for (int s = 0; s < kSlices; s++) {
-        float ya = y_lo + (float)s * dy;
-        float yb = ya + dy;
-        float ym = 0.5f * (ya + yb);
-        float ay = gr_fabsf(ym);
-        float row_hw = hw;
-        if (ay > inner_h) {
-            float cy = ay - inner_h;
-            float r2 = rr * rr - cy * cy;
-            row_hw = inner_w + ((r2 > 0.0f) ? gr_sqrtf(r2) : 0.0f);
-        }
-        float wy = 0.5f * (gr_erf_approx((yb - ly) * inv_s2) - gr_erf_approx((ya - ly) * inv_s2));
-        if (wy > 0.0f) {
-            sum += wy * shadow_erf_box_1d(lx, row_hw, inv_s2);
-        }
-    }
-    if (sum < 0.0f) { return 0.0f; }
-    if (sum > 1.0f) { return 1.0f; }
-    return sum;
-}
-
-static GrRid resolve_blurred_shadow_tex(
-    float   w,
-    float   h,
-    float   rr,
-    float   blur,
-    int32_t pad_px
-) {
-    float pad = (float)pad_px;
-    float tot_w = w + 2.0f * pad;
-    float tot_h = h + 2.0f * pad;
-    if (!(tot_w > 0.0f && tot_w < 1e30f) || !(tot_h > 0.0f && tot_h < 1e30f)) {
-        return GR_R_INVALID_ID;
-    }
-
-    int32_t qw = gr_q_halfpx(w);
-    int32_t qh = gr_q_halfpx(h);
-    int32_t qr = gr_q_halfpx(rr);
-    int32_t qb = gr_q_halfpx(blur);
-
-    for (int i = 0; i < GR_SHADOW_CACHE_SLOTS; i++) {
-        GrShadowEntry *e = &g_gfx.shadow_cache[i];
-        if (e->active
-            && e->q_w == qw
-            && e->q_h == qh
-            && e->q_r == qr
-            && e->q_blur == qb
-            && e->pad_px == pad_px)
-        {
-            e->last_use = ++g_gfx.cache_tick;
-            e->last_frame = g_gfx.paint_frame_seq;
-            return e->tex;
-        }
-    }
-
-    int slot_idx = -1;
-    uint64_t oldest = UINT64_MAX;
-    for (int i = 0; i < GR_SHADOW_CACHE_SLOTS; i++) {
-        if (!g_gfx.shadow_cache[i].active) {
-            slot_idx = i;
-            break;
-        }
-        if (g_gfx.shadow_cache[i].last_frame < g_gfx.paint_frame_seq
-            && g_gfx.shadow_cache[i].last_use < oldest)
-        {
-            oldest = g_gfx.shadow_cache[i].last_use;
-            slot_idx = i;
-        }
-    }
-    if (slot_idx < 0 && !deferred_tex_has_capacity()) {
-        return GR_R_INVALID_ID;
-    }
-
-    float max_dim = (tot_w > tot_h) ? tot_w : tot_h;
-    float scale = (max_dim > (float)GR_SHADOW_MAX_DIM) ? ((float)GR_SHADOW_MAX_DIM / max_dim) : 1.0f;
-    int out_w = (int)(tot_w * scale + 0.5f);
-    int out_h = (int)(tot_h * scale + 0.5f);
-    if (out_w < 8) { out_w = 8; }
-    if (out_h < 8) { out_h = 8; }
-
-    size_t dst_bytes = (size_t)out_w * (size_t)out_h * 4u;
-    uint8_t *dst = (uint8_t *)malloc(dst_bytes);
-    if (!dst) {
-        return GR_R_INVALID_ID;
-    }
-
-    float sigma = blur * 0.5f;
-    float inv_s2 = 1.0f / (sigma * 1.41421356f);
-    float hw = w * 0.5f;
-    float hh = h * 0.5f;
-    float inv_ow = 1.0f / (float)out_w;
-    float inv_oh = 1.0f / (float)out_h;
-
-    for (int py = 0; py < out_h; py++) {
-        float ly = (((float)py + 0.5f) * inv_oh - 0.5f) * tot_h;
-        uint8_t *row = dst + (size_t)py * (size_t)out_w * 4u;
-        for (int px = 0; px < out_w; px++) {
-            float lx = (((float)px + 0.5f) * inv_ow - 0.5f) * tot_w;
-            float cov = shadow_rounded_alpha(lx, ly, hw, hh, rr, sigma, inv_s2);
-            float af = cov * 255.0f + 0.5f;
-            if (af < 0.0f) { af = 0.0f; }
-            if (af > 255.0f) { af = 255.0f; }
-            uint8_t *dp = row + (size_t)px * 4u;
-            dp[0] = 255u;
-            dp[1] = 255u;
-            dp[2] = 255u;
-            dp[3] = (uint8_t)af;
-        }
-    }
-
-    GrRid tex = g_gfx.api.Rtexture_create_from_pixels(dst, out_w, out_h);
-    free(dst);
-    if (!rid_valid(tex)) {
-        return GR_R_INVALID_ID;
-    }
-
-    if (slot_idx >= 0) {
-        GrShadowEntry *e = &g_gfx.shadow_cache[slot_idx];
-        if (e->active && rid_valid(e->tex)) {
-            (void)deferred_tex_enqueue(e->tex);
-        }
-        e->active = 1;
-        e->q_w = qw;
-        e->q_h = qh;
-        e->q_r = qr;
-        e->q_blur = qb;
-        e->pad_px = pad_px;
-        e->tex = tex;
-        e->last_use = ++g_gfx.cache_tick;
-        e->last_frame = g_gfx.paint_frame_seq;
-    } else if (!deferred_tex_enqueue(tex)) {
-        return GR_R_INVALID_ID;
-    }
-    return tex;
-}
-
-static void draw_blurred_shadow(
-    GrRPainter         *painter,
-    const GrDisplayCmd *c,
-    float               r,
-    float               g,
-    float               b,
-    float               a
-) {
-    if (!(c->w > 0.0f && c->w < 1e30f) || !(c->h > 0.0f && c->h < 1e30f) || !(a > 0.001f)) {
-        return;
-    }
-    if ((c->x - c->x) != 0.0f || (c->y - c->y) != 0.0f) {
-        return;
-    }
-    float blur = (c->p1 > 0.0f) ? c->p1 : 0.0f;
-    float max_r = 0.5f * ((c->w < c->h) ? c->w : c->h);
-    float rr = (c->p0 > 0.0f) ? c->p0 : 0.0f;
-    if (rr > max_r) { rr = max_r; }
-
-    if (blur <= 0.5f) {
-        g_gfx.api.Rdraw_rect(painter, c->x, c->y, c->w, c->h, rr, r, g, b, a);
-        return;
-    }
-    if (blur > 256.0f) { blur = 256.0f; }
-    int32_t pad_px = (int32_t)(blur * 1.5f + 0.999f);
-    if (pad_px < 2) { pad_px = 2; }
-    if (pad_px > 128) { pad_px = 128; }
-    float pad = (float)pad_px;
-
-    GrRid tex = resolve_blurred_shadow_tex(c->w, c->h, rr, blur, pad_px);
-    if (rid_valid(tex)) {
-        g_gfx.api.Rdraw_image(
-            painter,
-            tex,
-            c->x - pad,
-            c->y - pad,
-            c->w + 2.0f * pad,
-            c->h + 2.0f * pad,
-            r,
-            g,
-            b,
-            a
-        );
-        return;
-    }
-    g_gfx.api.Rdraw_shadow(painter, c->x, c->y, c->w, c->h, rr, blur, r, g, b, a);
-}
-
-static void draw_rect_with_rounded_clips(
-    GrRPainter        *painter,
-    const GrDisplayCmd *c,
-    float                 r,
-    float                 g,
-    float                 b,
-    float                 a,
-    const GrClipEntry *clips,
-    int                   clip_depth
-) {
-    int ridx = -1;
-    for (int i = clip_depth - 1; i >= 0; i--) {
-        if (clips[i].radius > 0.25f) {
-            ridx = i;
-            break;
-        }
-    }
-    if (ridx < 0) {
-        g_gfx.api.Rdraw_rect(painter, c->x, c->y, c->w, c->h, c->p0, r, g, b, a);
-        return;
-    }
-
-    const GrClipEntry *cl = &clips[ridx];
-    float ix0 = (c->x > cl->x) ? c->x : cl->x;
-    float iy0 = (c->y > cl->y) ? c->y : cl->y;
-    float ix1 = ((c->x + c->w) < (cl->x + cl->w)) ? (c->x + c->w) : (cl->x + cl->w);
-    float iy1 = ((c->y + c->h) < (cl->y + cl->h)) ? (c->y + c->h) : (cl->y + cl->h);
-    float iw = ix1 - ix0;
-    float ih = iy1 - iy0;
-    if (iw <= 0.0f || ih <= 0.0f) {
-        return;
-    }
-
-    float cr = cl->radius;
-    // Fast path: rect lies completely inside the non-corner cross of the rounded clip.
-    if ((ix0 >= cl->x + cr && ix1 <= cl->x + cl->w - cr)
-        || (iy0 >= cl->y + cr && iy1 <= cl->y + cl->h - cr))
-    {
-        g_gfx.api.Rdraw_rect(painter, c->x, c->y, c->w, c->h, c->p0, r, g, b, a);
-        return;
-    }
-
-    // Exact GPU intersection of a sharp child rect with a rounded clip:
-    // scissor to the child's clamped bounds and draw the rounded clip shape.
-    if (c->p0 < 0.25f) {
-        g_gfx.api.Rdraw_push_clip_rect(painter, ix0, iy0, iw, ih);
-        g_gfx.api.Rdraw_rect(painter, cl->x, cl->y, cl->w, cl->h, cr, r, g, b, a);
-        g_gfx.api.Rdraw_pop_clip_rect(painter);
-        return;
-    }
-
-    int flush_l = (ix0 <= cl->x + 0.5f);
-    int flush_r = (ix1 >= cl->x + cl->w - 0.5f);
-    int flush_t = (iy0 <= cl->y + 0.5f);
-    int flush_b = (iy1 >= cl->y + cl->h - 0.5f);
-    if (flush_l && flush_r && flush_t && flush_b) {
-        float eff_r = (c->p0 > cr) ? c->p0 : cr;
-        g_gfx.api.Rdraw_rect(painter, ix0, iy0, iw, ih, eff_r, r, g, b, a);
-        return;
-    }
-    g_gfx.api.Rdraw_rect(painter, c->x, c->y, c->w, c->h, c->p0, r, g, b, a);
-}
+#include "raven_compositor.h"
 
 static void on_canvas_paint(
     GrRid       widget,
     GrRPainter *painter,
-    float          width,
-    float          height,
-    void          *user_data
+    float       width,
+    float       height,
+    void       *user_data
 ) {
     GrWindowSlot *slot = (GrWindowSlot *)user_data;
     if (!slot || !slot->active || !painter || slot->canvas_id != widget) {
@@ -2164,46 +1793,238 @@ static void on_canvas_paint(
 
     GrClipEntry clip_stack[GR_MAX_CLIP_DEPTH];
     int clip_depth = 0;
+    int clip_overflow = 0;
     int rounded_clip_count = 0;
+
+    GrMat2D xform_stack[GR_MAX_TRANSFORM_DEPTH];
+    int xform_depth = 0;
+    int xform_overflow = 0;
+    GrMat2D cur_xform = gr_mat_identity();
+
     char text_stack[1024];
 
     for (size_t i = 0; i < slot->cmd_count; i++) {
         const GrDisplayCmd *c = &slot->cmds[i];
         float r, g, b, a;
         unpack_rgba(c->rgba, &r, &g, &b, &a);
+        int aa_xform = gr_mat_is_axis_aligned(cur_xform);
 
         switch (c->kind) {
-            case GR_CMD_RECT:
-                if (rounded_clip_count > 0) {
-                    draw_rect_with_rounded_clips(painter, c, r, g, b, a, clip_stack, clip_depth);
+            case GR_CMD_RECT: {
+                if (!gr_is_finite(c->x) || !gr_is_finite(c->y)
+                    || !gr_is_finite(c->w) || !gr_is_finite(c->h)
+                    || c->w <= 0.0f || c->h <= 0.0f || a <= 0.001f)
+                {
+                    break;
+                }
+                float radii[4];
+                size_t off = 0u;
+                if (!gr_extract_radii4(slot, c, c->w, c->h, radii, &off)) {
+                    break;
+                }
+                if (aa_xform) {
+                    float nx, ny, nw, nh, nr[4];
+                    if (!gr_mat_transform_rect_aa(cur_xform, c->x, c->y, c->w, c->h, radii, &nx, &ny, &nw, &nh, nr)) {
+                        break;
+                    }
+                    if (rounded_clip_count > 0) {
+                        draw_rect4_with_rounded_clips(painter, nx, ny, nw, nh, nr, r, g, b, a, clip_stack, clip_depth);
+                    } else {
+                        draw_rect4_raw(painter, nx, ny, nw, nh, nr, r, g, b, a);
+                    }
+                } else if (gr_radii4_max(radii) < 0.25f && rounded_clip_count == 0) {
+                    float x0, y0, x1, y1, x2, y2, x3, y3;
+                    gr_mat_apply(cur_xform, c->x, c->y, &x0, &y0);
+                    gr_mat_apply(cur_xform, c->x + c->w, c->y, &x1, &y1);
+                    gr_mat_apply(cur_xform, c->x + c->w, c->y + c->h, &x2, &y2);
+                    gr_mat_apply(cur_xform, c->x, c->y + c->h, &x3, &y3);
+                    if (!gr_is_finite(x0) || !gr_is_finite(y0) || !gr_is_finite(x1) || !gr_is_finite(y1)
+                        || !gr_is_finite(x2) || !gr_is_finite(y2) || !gr_is_finite(x3) || !gr_is_finite(y3))
+                    {
+                        break;
+                    }
+                    g_gfx.api.Rdraw_triangle(painter, x0, y0, x1, y1, x2, y2, r, g, b, a);
+                    g_gfx.api.Rdraw_triangle(painter, x0, y0, x2, y2, x3, y3, r, g, b, a);
                 } else {
-                    g_gfx.api.Rdraw_rect(painter, c->x, c->y, c->w, c->h, c->p0, r, g, b, a);
+                    draw_rotated_cmd_cached(painter, slot, i, cur_xform, clip_stack, clip_depth);
                 }
                 break;
+            }
 
-            case GR_CMD_RECT_OUTLINE:
-                g_gfx.api.Rdraw_rect_outline(painter, c->x, c->y, c->w, c->h, c->p0, c->p1, r, g, b, a);
+            case GR_CMD_RECT_OUTLINE: {
+                if (!gr_is_finite(c->x) || !gr_is_finite(c->y)
+                    || !gr_is_finite(c->w) || !gr_is_finite(c->h)
+                    || !gr_is_finite(c->p1) || c->w <= 0.0f || c->h <= 0.0f
+                    || c->p1 <= 0.0f || a <= 0.001f)
+                {
+                    break;
+                }
+                float radii[4];
+                size_t off = 0u;
+                if (!gr_extract_radii4(slot, c, c->w, c->h, radii, &off)) {
+                    break;
+                }
+                if (aa_xform) {
+                    float nx, ny, nw, nh, nr[4];
+                    if (!gr_mat_transform_rect_aa(cur_xform, c->x, c->y, c->w, c->h, radii, &nx, &ny, &nw, &nh, nr)) {
+                        break;
+                    }
+                    float sc = gr_sqrtf(gr_fabsf(cur_xform.a * cur_xform.d));
+                    float thick = c->p1 * (sc > 0.01f ? sc : 1.0f);
+                    if (!gr_is_finite(thick)) { break; }
+                    draw_rect_outline4_raw(painter, nx, ny, nw, nh, nr, thick, r, g, b, a);
+                } else {
+                    draw_rotated_cmd_cached(painter, slot, i, cur_xform, clip_stack, clip_depth);
+                }
                 break;
+            }
 
-            case GR_CMD_SHADOW:
-                draw_blurred_shadow(painter, c, r, g, b, a);
+            case GR_CMD_SHADOW: {
+                if (!gr_is_finite(c->x) || !gr_is_finite(c->y)
+                    || !gr_is_finite(c->w) || !gr_is_finite(c->h)
+                    || !gr_is_finite(c->p1) || c->w <= 0.0f || c->h <= 0.0f || a <= 0.001f)
+                {
+                    break;
+                }
+                float radii[4];
+                size_t off = 0u;
+                if (!gr_extract_radii4(slot, c, c->w, c->h, radii, &off)) {
+                    break;
+                }
+                int cutout = ((c->flags & GR_DL_FLAG_SHADOW_CUTOUT) != 0u) ? 1 : 0;
+                if (aa_xform) {
+                    float nx, ny, nw, nh, nr[4];
+                    if (!gr_mat_transform_rect_aa(cur_xform, c->x, c->y, c->w, c->h, radii, &nx, &ny, &nw, &nh, nr)) {
+                        break;
+                    }
+                    float sc = gr_sqrtf(gr_fabsf(cur_xform.a * cur_xform.d));
+                    float blur = (c->p1 > 0.0f ? c->p1 : 0.0f) * (sc > 0.01f ? sc : 1.0f);
+                    draw_outer_shadow4(painter, nx, ny, nw, nh, nr, blur, cutout, r, g, b, a);
+                } else {
+                    draw_rotated_cmd_cached(painter, slot, i, cur_xform, clip_stack, clip_depth);
+                }
                 break;
+            }
 
-            case GR_CMD_LINE:
-                g_gfx.api.Rdraw_line(painter, c->x, c->y, c->w, c->h, c->p1, r, g, b, a);
+            case GR_CMD_INSET_SHADOW: {
+                if (!gr_is_finite(c->x) || !gr_is_finite(c->y)
+                    || !gr_is_finite(c->w) || !gr_is_finite(c->h)
+                    || !gr_is_finite(c->p1) || c->w <= 0.0f || c->h <= 0.0f || a <= 0.001f)
+                {
+                    break;
+                }
+                float radii[4];
+                size_t off = 0u;
+                if (!gr_extract_radii4(slot, c, c->w, c->h, radii, &off)) {
+                    break;
+                }
+                float ox = 0.0f, oy = 0.0f, spread = 0.0f;
+                const uint8_t *sb = NULL;
+                size_t sb_len = 0u;
+                if (!gr_sideband_slice(slot, c, &sb, &sb_len)) {
+                    break;
+                }
+                if (sb_len > off) {
+                    if (sb_len - off < 12u) {
+                        break;
+                    }
+                    ox = gr_read_f32_le(sb + off);
+                    oy = gr_read_f32_le(sb + off + 4u);
+                    spread = gr_read_f32_le(sb + off + 8u);
+                    if (!gr_is_finite(ox) || !gr_is_finite(oy) || !gr_is_finite(spread)) {
+                        break;
+                    }
+                }
+                if (aa_xform) {
+                    float nx, ny, nw, nh, nr[4];
+                    if (!gr_mat_transform_rect_aa(cur_xform, c->x, c->y, c->w, c->h, radii, &nx, &ny, &nw, &nh, nr)) {
+                        break;
+                    }
+                    float sc = gr_sqrtf(gr_fabsf(cur_xform.a * cur_xform.d));
+                    float eff_sc = (sc > 0.01f) ? sc : 1.0f;
+                    draw_inset_shadow4(
+                        painter, nx, ny, nw, nh, nr,
+                        ox * cur_xform.a, oy * cur_xform.d,
+                        (c->p1 > 0.0f ? c->p1 : 0.0f) * eff_sc,
+                        spread * eff_sc,
+                        r, g, b, a
+                    );
+                } else {
+                    draw_rotated_cmd_cached(painter, slot, i, cur_xform, clip_stack, clip_depth);
+                }
                 break;
+            }
 
-            case GR_CMD_CIRCLE:
-                g_gfx.api.Rdraw_circle(painter, c->x, c->y, c->p0, r, g, b, a);
+            case GR_CMD_GRADIENT: {
+                if (!gr_is_finite(c->x) || !gr_is_finite(c->y)
+                    || !gr_is_finite(c->w) || !gr_is_finite(c->h)
+                    || c->w <= 0.0f || c->h <= 0.0f)
+                {
+                    break;
+                }
+                if (aa_xform) {
+                    float radii[4];
+                    GrGradientSpec gs;
+                    if (!gr_decode_gradient(slot, c, c->w, c->h, radii, &gs)) {
+                        break;
+                    }
+                    float nx, ny, nw, nh, nr[4];
+                    if (!gr_mat_transform_rect_aa(cur_xform, c->x, c->y, c->w, c->h, radii, &nx, &ny, &nw, &nh, nr)
+                        || nw <= 0.0f || nh <= 0.0f)
+                    {
+                        break;
+                    }
+                    GrRid tex = resolve_gradient_tex(nx, ny, nw, nh, nr, &gs, clip_stack, clip_depth);
+                    if (rid_valid(tex)) {
+                        g_gfx.api.Rdraw_image(painter, tex, nx, ny, nw, nh, 1.0f, 1.0f, 1.0f, 1.0f);
+                    }
+                } else {
+                    draw_rotated_cmd_cached(painter, slot, i, cur_xform, clip_stack, clip_depth);
+                }
                 break;
+            }
+
+            case GR_CMD_LINE: {
+                if (!gr_is_finite(c->x) || !gr_is_finite(c->y)
+                    || !gr_is_finite(c->w) || !gr_is_finite(c->h)
+                    || !gr_is_finite(c->p1) || c->p1 <= 0.0f || a <= 0.001f)
+                {
+                    break;
+                }
+                float x0, y0, x1, y1;
+                gr_mat_apply(cur_xform, c->x, c->y, &x0, &y0);
+                gr_mat_apply(cur_xform, c->w, c->h, &x1, &y1);
+                float sc = gr_sqrtf(gr_fabsf(cur_xform.a * cur_xform.d - cur_xform.b * cur_xform.c));
+                g_gfx.api.Rdraw_line(painter, x0, y0, x1, y1, c->p1 * (sc > 0.01f ? sc : 1.0f), r, g, b, a);
+                break;
+            }
+
+            case GR_CMD_CIRCLE: {
+                if (!gr_is_finite(c->x) || !gr_is_finite(c->y)
+                    || !gr_is_finite(c->p0) || c->p0 <= 0.0f || a <= 0.001f)
+                {
+                    break;
+                }
+                if (aa_xform && gr_fabsf(gr_fabsf(cur_xform.a) - gr_fabsf(cur_xform.d)) < 1e-3f) {
+                    float cx, cy;
+                    gr_mat_apply(cur_xform, c->x, c->y, &cx, &cy);
+                    g_gfx.api.Rdraw_circle(painter, cx, cy, c->p0 * gr_fabsf(cur_xform.a), r, g, b, a);
+                } else {
+                    draw_rotated_cmd_cached(painter, slot, i, cur_xform, clip_stack, clip_depth);
+                }
+                break;
+            }
 
             case GR_CMD_TEXT: {
-                if (c->text_len == 0) {
+                if (c->text_len == 0u) {
+                    break;
+                }
+                if (!gr_is_finite(c->x) || !gr_is_finite(c->y) || !gr_is_finite(c->p1)) {
                     break;
                 }
                 size_t ts = (size_t)c->text_start;
                 size_t tl = (size_t)c->text_len;
-                if (ts > slot->text_len || tl > slot->text_len - ts) {
+                if (!slot->text_buf || ts > slot->text_len || tl > slot->text_len - ts) {
                     break;
                 }
                 int heap_used = 0;
@@ -2214,8 +2035,11 @@ static void on_canvas_paint(
                     sizeof(text_stack),
                     &heap_used
                 );
-                GrRid font = (c->resource_id == 0) ? GR_R_INVALID_ID : (GrRid)c->resource_id;
-                g_gfx.api.Rdraw_text(painter, font, c->p1, c->x, c->y, str, r, g, b, a);
+                GrRid font = (c->resource_id == 0u) ? GR_R_INVALID_ID : (GrRid)c->resource_id;
+                float tx, ty;
+                gr_mat_apply(cur_xform, c->x, c->y, &tx, &ty);
+                float sc = gr_sqrtf(gr_fabsf(cur_xform.a * cur_xform.d - cur_xform.b * cur_xform.c));
+                g_gfx.api.Rdraw_text(painter, font, c->p1 * (sc > 0.01f ? sc : 1.0f), tx, ty, str, r, g, b, a);
                 if (heap_used) {
                     free(str);
                 }
@@ -2223,67 +2047,187 @@ static void on_canvas_paint(
             }
 
             case GR_CMD_IMAGE:
-                if (c->resource_id != 0 && c->resource_id != GR_R_INVALID_ID) {
-                    GrRid draw_tex = (GrRid)c->resource_id;
-                    if (rounded_clip_count > 0) {
-                        draw_tex = resolve_rounded_clipped_image(
-                            draw_tex,
-                            c->x,
-                            c->y,
-                            c->w,
-                            c->h,
-                            clip_stack,
-                            clip_depth
-                        );
+            case GR_CMD_IMAGE_SUBRECT: {
+                if (c->resource_id == 0u || c->resource_id == GR_R_INVALID_ID) {
+                    break;
+                }
+                if (!gr_is_finite(c->x) || !gr_is_finite(c->y)
+                    || !gr_is_finite(c->w) || !gr_is_finite(c->h)
+                    || c->w <= 0.0f || c->h <= 0.0f || a <= 0.001f)
+                {
+                    break;
+                }
+                float uv[4] = { 0.0f, 0.0f, 1.0f, 1.0f };
+                int is_subrect = (c->kind == GR_CMD_IMAGE_SUBRECT);
+                if (is_subrect) {
+                    const uint8_t *sb = NULL;
+                    size_t sb_len = 0u;
+                    if (!gr_sideband_slice(slot, c, &sb, &sb_len) || sb_len < 16u) {
+                        break;
                     }
-                    if (rid_valid(draw_tex)) {
-                        g_gfx.api.Rdraw_image(
-                            painter,
-                            draw_tex,
-                            c->x,
-                            c->y,
-                            c->w,
-                            c->h,
-                            r,
-                            g,
-                            b,
-                            a
-                        );
+                    int uv_ok = 1;
+                    for (int k = 0; k < 4; k++) {
+                        uv[k] = gr_read_f32_le(sb + (size_t)k * 4u);
+                        if (!gr_is_finite(uv[k])) { uv_ok = 0; break; }
+                    }
+                    if (!uv_ok || uv[0] < 0.0f || uv[2] > 1.0f || uv[0] >= uv[2]
+                        || uv[1] < 0.0f || uv[3] > 1.0f || uv[1] >= uv[3])
+                    {
+                        break;
                     }
                 }
+                if (!aa_xform) {
+                    draw_rotated_cmd_cached(painter, slot, i, cur_xform, clip_stack, clip_depth);
+                    break;
+                }
+                float zr[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+                float nx, ny, nw, nh, nr[4];
+                if (!gr_mat_transform_rect_aa(cur_xform, c->x, c->y, c->w, c->h, zr, &nx, &ny, &nw, &nh, nr)
+                    || nw <= 0.0f || nh <= 0.0f)
+                {
+                    break;
+                }
+                GrRid src_tex = (GrRid)c->resource_id;
+                if ((is_subrect || rounded_clip_count > 0)
+                    && try_draw_image_uv_gpu(
+                        painter, src_tex, nx, ny, nw, nh, uv, r, g, b, a, clip_stack, clip_depth
+                    ))
+                {
+                    break;
+                }
+                GrRid draw_tex = src_tex;
+                if (is_subrect || rounded_clip_count > 0) {
+                    draw_tex = resolve_clipped_subrect_image(
+                        src_tex, nx, ny, nw, nh, uv, clip_stack, clip_depth
+                    );
+                }
+                if (rid_valid(draw_tex)) {
+                    g_gfx.api.Rdraw_image(painter, draw_tex, nx, ny, nw, nh, r, g, b, a);
+                }
                 break;
+            }
 
-            case GR_CMD_GLASS:
-                g_gfx.api.Rdraw_glass(painter, c->x, c->y, c->w, c->h, c->p0, r, g, b, a);
+            case GR_CMD_GLASS: {
+                if (!gr_is_finite(c->x) || !gr_is_finite(c->y)
+                    || !gr_is_finite(c->w) || !gr_is_finite(c->h)
+                    || c->w <= 0.0f || c->h <= 0.0f)
+                {
+                    break;
+                }
+                float radii[4];
+                size_t off = 0u;
+                if (!gr_extract_radii4(slot, c, c->w, c->h, radii, &off)) {
+                    break;
+                }
+                if (aa_xform) {
+                    float nx, ny, nw, nh, nr[4];
+                    if (!gr_mat_transform_rect_aa(cur_xform, c->x, c->y, c->w, c->h, radii, &nx, &ny, &nw, &nh, nr)) {
+                        break;
+                    }
+                    draw_glass4_raw(painter, nx, ny, nw, nh, nr, r, g, b, a);
+                } else {
+                    float ax0, ay0, ax1, ay1;
+                    gr_mat_transform_aabb(cur_xform, c->x, c->y, c->w, c->h, &ax0, &ay0, &ax1, &ay1);
+                    if (!gr_is_finite(ax0) || !gr_is_finite(ay0) || !gr_is_finite(ax1) || !gr_is_finite(ay1)
+                        || !gr_is_finite(ax1 - ax0) || !gr_is_finite(ay1 - ay0))
+                    {
+                        break;
+                    }
+                    g_gfx.api.Rdraw_glass(painter, ax0, ay0, ax1 - ax0, ay1 - ay0, 0.0f, r, g, b, a);
+                }
                 break;
+            }
 
-            case GR_CMD_PUSH_CLIP:
+            case GR_CMD_PUSH_CLIP: {
                 if (clip_depth < GR_MAX_CLIP_DEPTH) {
-                    float cr = (c->p0 > 0.0f) ? c->p0 : 0.0f;
-                    float min_dim = (c->w < c->h) ? c->w : c->h;
-                    float max_r = (min_dim > 0.0f) ? (min_dim * 0.5f) : 0.0f;
-                    if (cr > max_r) { cr = max_r; }
-                    clip_stack[clip_depth].x = c->x;
-                    clip_stack[clip_depth].y = c->y;
-                    clip_stack[clip_depth].w = c->w;
-                    clip_stack[clip_depth].h = c->h;
-                    clip_stack[clip_depth].radius = cr;
-                    if (cr > 0.25f) {
+                    float radii[4];
+                    size_t off = 0u;
+                    if (!gr_is_finite(c->x) || !gr_is_finite(c->y)
+                        || !gr_is_finite(c->w) || !gr_is_finite(c->h))
+                    {
+                        clip_overflow++;
+                        break;
+                    }
+                    float cw = (c->w > 0.0f) ? c->w : 0.0f;
+                    float ch = (c->h > 0.0f) ? c->h : 0.0f;
+                    if (!gr_extract_radii4(slot, c, cw, ch, radii, &off)) {
+                        clip_overflow++;
+                        break;
+                    }
+                    float nx, ny, nw, nh, nr[4];
+                    if (aa_xform) {
+                        if (!gr_mat_transform_rect_aa(cur_xform, c->x, c->y, cw, ch, radii, &nx, &ny, &nw, &nh, nr)) {
+                            clip_overflow++;
+                            break;
+                        }
+                    } else {
+                        float ax0, ay0, ax1, ay1;
+                        gr_mat_transform_aabb(cur_xform, c->x, c->y, cw, ch, &ax0, &ay0, &ax1, &ay1);
+                        nx = ax0; ny = ay0; nw = ax1 - ax0; nh = ay1 - ay0;
+                        nr[0] = nr[1] = nr[2] = nr[3] = 0.0f;
+                        if (!gr_is_finite(nx) || !gr_is_finite(ny) || !gr_is_finite(nw) || !gr_is_finite(nh)) {
+                            clip_overflow++;
+                            break;
+                        }
+                    }
+                    int has_r = (gr_radii4_max(nr) > 0.25f) ? 1 : 0;
+                    clip_stack[clip_depth].x = nx;
+                    clip_stack[clip_depth].y = ny;
+                    clip_stack[clip_depth].w = nw;
+                    clip_stack[clip_depth].h = nh;
+                    memcpy(clip_stack[clip_depth].radii, nr, sizeof(nr));
+                    clip_stack[clip_depth].has_radius = has_r;
+                    if (has_r) {
                         rounded_clip_count++;
                     }
-                    g_gfx.api.Rdraw_push_clip_rect(painter, c->x, c->y, c->w, c->h);
+                    g_gfx.api.Rdraw_push_clip_rect(painter, nx, ny, nw, nh);
                     clip_depth++;
+                } else {
+                    clip_overflow++;
                 }
                 break;
+            }
 
             case GR_CMD_POP_CLIP:
-                if (clip_depth > 0) {
+                if (clip_overflow > 0) {
+                    clip_overflow--;
+                } else if (clip_depth > 0) {
                     clip_depth--;
-                    if (clip_stack[clip_depth].radius > 0.25f && rounded_clip_count > 0) {
+                    if (clip_stack[clip_depth].has_radius && rounded_clip_count > 0) {
                         rounded_clip_count--;
                     }
                     g_gfx.api.Rdraw_pop_clip_rect(painter);
                 }
+                break;
+
+            case GR_CMD_PUSH_TRANSFORM:
+                if (xform_depth < GR_MAX_TRANSFORM_DEPTH) {
+                    xform_stack[xform_depth++] = cur_xform;
+                    GrMat2D m = { c->x, c->y, c->w, c->h, c->p0, c->p1 };
+                    if (gr_mat_is_finite(m)) {
+                        GrMat2D next = gr_mat_mul(cur_xform, m);
+                        if (gr_mat_is_finite(next)) {
+                            cur_xform = next;
+                        }
+                    }
+                } else {
+                    xform_overflow++;
+                }
+                break;
+
+            case GR_CMD_POP_TRANSFORM:
+                if (xform_overflow > 0) {
+                    xform_overflow--;
+                } else if (xform_depth > 0) {
+                    cur_xform = xform_stack[--xform_depth];
+                }
+                break;
+
+            case GR_CMD_PUSH_LAYER:
+                i = execute_layer_block(painter, slot, i, cur_xform, clip_stack, clip_depth);
+                break;
+
+            case GR_CMD_POP_LAYER:
                 break;
 
             default:
@@ -2374,6 +2318,14 @@ int32_t goose_raven_init(
     g_gfx.err_count = 0;
     g_gfx.pending_capture = NULL;
     g_gfx.pending_capture_bytes = 0;
+    g_gfx.shader_image_uv = GR_R_INVALID_ID;
+    g_gfx.shader_image_uv_tried = 0;
+#ifdef __APPLE__
+    g_gfx.use_vulkan_shaders = (desc.backend == (RavenBackendArg)GR_R_BACKEND_VULKAN) ? 1 : 0;
+#else
+    g_gfx.use_vulkan_shaders = (desc.backend == (RavenBackendArg)GR_R_BACKEND_VULKAN
+        || desc.backend == (RavenBackendArg)GR_R_BACKEND_DEFAULT) ? 1 : 0;
+#endif
     g_gfx.initialized = 1;
 
 #ifdef GOOSE_RAVEN_ABI_CHECK
@@ -2724,8 +2676,23 @@ uint32_t goose_raven_texture_create_svg(GrBytesRo svg, float scale) {
     if (!g_gfx.initialized || !svg.data || svg.len <= 0) {
         return 0;
     }
-    GrRid id = g_gfx.api.Rtexture_create_from_svg((const char *)svg.data, (size_t)svg.len, scale);
-    return (id == GR_R_INVALID_ID) ? 0u : (uint32_t)id;
+    GrRid id = GR_R_INVALID_ID;
+    int dec_w = 0;
+    int dec_h = 0;
+    uint8_t *px = g_gfx.api.Rimage_decode(svg.data, (size_t)svg.len, &dec_w, &dec_h);
+    if (px) {
+        if (dec_w > 0 && dec_h > 0) {
+            id = g_gfx.api.Rtexture_create_from_pixels(px, dec_w, dec_h);
+            if (rid_valid(id)) {
+                tex_src_store(id, px, (int32_t)dec_w, (int32_t)dec_h);
+            }
+        }
+        g_gfx.api.Rpixels_free(px);
+    }
+    if (!rid_valid(id)) {
+        id = g_gfx.api.Rtexture_create_from_svg((const char *)svg.data, (size_t)svg.len, scale);
+    }
+    return rid_valid(id) ? (uint32_t)id : 0u;
 }
 
 static int validate_rgba_dims(GrBytesRo rgba, int32_t w, int32_t h) {
@@ -3192,6 +3159,21 @@ int32_t goose_raven_window_size(uint32_t handle, int32_t *out_w, int32_t *out_h)
     write_i32(out_w, (int32_t)w);
     write_i32(out_h, (int32_t)h);
     return 1;
+}
+
+float goose_raven_window_scale(uint32_t handle) {
+    if (!g_gfx.initialized) {
+        return 1.0f;
+    }
+    GrWindowSlot *slot = get_slot(handle);
+    if (!slot) {
+        return 1.0f;
+    }
+    float s = g_gfx.api.Rwindow_get_scale(slot->window_id);
+    if (!gr_is_finite(s) || s <= 0.0f || s > 64.0f) {
+        return 1.0f;
+    }
+    return s;
 }
 
 int32_t goose_raven_canvas_rect(
