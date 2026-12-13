@@ -27,16 +27,18 @@ C API (1,206 functions, 81 enums, 13 POD structs) with a safe 48-byte
 - Optional 2D canvas renderer (`display_list.goose`, `shell.goose`): 48-byte
   zero-padding `DisplayCmd` batches (`submit_display_list`, `submit_display_cmds`,
   and packed 48-byte slice `submit_display_list_bytes`), fail-closed `RavenLimits`,
-  rounded-clip mask caching, Gaussian blurred `CMD_SHADOW` texture caching,
-  `DL_FLAG_RADII4` 4-corner radii, linear/radial `CMD_GRADIENT`, `CMD_INSET_SHADOW`,
-  2D `CMD_PUSH_TRANSFORM`, bounded offscreen `CMD_PUSH_LAYER` opacity/blur,
+  rounded-clip mask caching, Gaussian blurred `CMD_SHADOW` texture caching with
+  element-box `DL_FLAG_SHADOW_CUTOUT`, `DL_FLAG_RADII4` 4-corner and `DL_FLAG_RADII8`
+  elliptical corner radii, linear/radial `CMD_GRADIENT`, `CMD_INSET_SHADOW`,
+  2D `CMD_PUSH_TRANSFORM`, bounded offscreen `CMD_PUSH_LAYER` opacity/blur/color-matrix/
+  `FilterOp` chains and cached `LAYER_MODE_BACKDROP` compositing, tinted
   `CMD_IMAGE_SUBRECT` with Vulkan SPIR-V UV shader, `window_scale`,
   framebuffer RGBA capture, and headless `GfxBackend.Null`.
 
 ## Quick start
 
 ```goose
-import raven from "github.com/Lemon4ksan/goose-raven@v0.3.0";
+import raven from "github.com/Lemon4ksan/goose-raven@v0.4.0";
 
 fn main() {
     let cfg = raven::GfxConfig {
