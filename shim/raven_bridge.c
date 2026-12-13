@@ -137,6 +137,7 @@ enum {
     GR_DL_FLAG_GRAD_REPEATING   = 8u,
     GR_DL_FLAG_GRAD_RADIAL_GEOM = 16u,
     GR_DL_FLAG_SHADOW_CUTOUT    = 4u,
+    GR_DL_FLAG_RADII8           = 32u,
     GR_DL_FLAG_LAYER_MODE_MASK  = 0xFF00u
 };
 
@@ -614,11 +615,18 @@ static void gr_verify_raven_abi_signatures(GrRavenApi *a) {
 #define GR_SHADOW_CACHE_SLOTS   64
 #define GR_SHADOW_MAX_DIM       384
 #define GR_GRAD_CACHE_SLOTS     64
-#define GR_GRAD_MAX_DIM         512
+#define GR_GRAD_MAX_DIM         1024
+#define GR_GRAD_MAX_PIXELS      (512u * 512u)
 #define GR_LAYER_CACHE_SLOTS    32
-#define GR_LAYER_MAX_DIM        512
+#define GR_LAYER_MAX_DIM        1024
+#define GR_LAYER_MAX_PIXELS     (1024u * 1024u)
 #define GR_DEFERRED_TEX_CAP     512
 #define GR_MAX_AFFECT_CLIPS     4
+
+typedef struct {
+    float rx[4];
+    float ry[4];
+} GrRadii8;
 
 typedef struct {
     GrRid tex_id;
@@ -638,7 +646,7 @@ typedef struct {
     int32_t  q_ih;
     int32_t  q_uv[4];
     int      clip_count;
-    int32_t  q_clips[GR_MAX_AFFECT_CLIPS][8];
+    int32_t  q_clips[GR_MAX_AFFECT_CLIPS][12];
     GrRid masked_tex;
     uint64_t last_use;
     uint64_t last_frame;
@@ -648,11 +656,13 @@ typedef struct {
     int      active;
     int32_t  q_w;
     int32_t  q_h;
-    int32_t  q_r[4];
+    int32_t  q_rx[4];
+    int32_t  q_ry[4];
     int32_t  q_blur;
     int32_t  pad_px;
     int      is_inset;
     int      cutout;
+    uint64_t cut_hash;
     int32_t  q_ox;
     int32_t  q_oy;
     int32_t  q_spread;
@@ -683,12 +693,12 @@ typedef struct {
 } GrDeferredTex;
 
 typedef struct {
-    float x;
-    float y;
-    float w;
-    float h;
-    float radii[4];
-    int   has_radius;
+    float    x;
+    float    y;
+    float    w;
+    float    h;
+    GrRadii8 radii;
+    int      has_radius;
 } GrClipEntry;
 
 typedef struct {
@@ -719,6 +729,7 @@ typedef struct {
     size_t           text_cap;
     float            last_canvas_w;
     float            last_canvas_h;
+    uint32_t         clear_rgba;
 } GrWindowSlot;
 
 static struct {
@@ -1224,6 +1235,7 @@ static void reset_slot(GrWindowSlot *slot) {
     slot->canvas_id = GR_R_INVALID_ID;
     slot->last_canvas_w = 0.0f;
     slot->last_canvas_h = 0.0f;
+    slot->clear_rgba = 0x000000FFu;
 }
 
 static GrWindowSlot *get_slot(uint32_t handle) {
@@ -1817,22 +1829,23 @@ static void on_canvas_paint(
                 {
                     break;
                 }
-                float radii[4];
+                GrRadii8 radii;
                 size_t off = 0u;
-                if (!gr_extract_radii4(slot, c, c->w, c->h, radii, &off)) {
+                if (!gr_extract_radii8(slot, c, c->w, c->h, &radii, &off)) {
                     break;
                 }
                 if (aa_xform) {
-                    float nx, ny, nw, nh, nr[4];
-                    if (!gr_mat_transform_rect_aa(cur_xform, c->x, c->y, c->w, c->h, radii, &nx, &ny, &nw, &nh, nr)) {
+                    float nx, ny, nw, nh;
+                    GrRadii8 nr;
+                    if (!gr_mat_transform_rect_aa8(cur_xform, c->x, c->y, c->w, c->h, &radii, &nx, &ny, &nw, &nh, &nr)) {
                         break;
                     }
                     if (rounded_clip_count > 0) {
-                        draw_rect4_with_rounded_clips(painter, nx, ny, nw, nh, nr, r, g, b, a, clip_stack, clip_depth);
+                        draw_rect8_with_rounded_clips(painter, nx, ny, nw, nh, &nr, r, g, b, a, clip_stack, clip_depth);
                     } else {
-                        draw_rect4_raw(painter, nx, ny, nw, nh, nr, r, g, b, a);
+                        draw_rect8_raw(painter, nx, ny, nw, nh, &nr, r, g, b, a);
                     }
-                } else if (gr_radii4_max(radii) < 0.25f && rounded_clip_count == 0) {
+                } else if (gr_radii8_max(&radii) < 0.25f && rounded_clip_count == 0) {
                     float x0, y0, x1, y1, x2, y2, x3, y3;
                     gr_mat_apply(cur_xform, c->x, c->y, &x0, &y0);
                     gr_mat_apply(cur_xform, c->x + c->w, c->y, &x1, &y1);
@@ -1859,20 +1872,21 @@ static void on_canvas_paint(
                 {
                     break;
                 }
-                float radii[4];
+                GrRadii8 radii;
                 size_t off = 0u;
-                if (!gr_extract_radii4(slot, c, c->w, c->h, radii, &off)) {
+                if (!gr_extract_radii8(slot, c, c->w, c->h, &radii, &off)) {
                     break;
                 }
                 if (aa_xform) {
-                    float nx, ny, nw, nh, nr[4];
-                    if (!gr_mat_transform_rect_aa(cur_xform, c->x, c->y, c->w, c->h, radii, &nx, &ny, &nw, &nh, nr)) {
+                    float nx, ny, nw, nh;
+                    GrRadii8 nr;
+                    if (!gr_mat_transform_rect_aa8(cur_xform, c->x, c->y, c->w, c->h, &radii, &nx, &ny, &nw, &nh, &nr)) {
                         break;
                     }
                     float sc = gr_sqrtf(gr_fabsf(cur_xform.a * cur_xform.d));
                     float thick = c->p1 * (sc > 0.01f ? sc : 1.0f);
                     if (!gr_is_finite(thick)) { break; }
-                    draw_rect_outline4_raw(painter, nx, ny, nw, nh, nr, thick, r, g, b, a);
+                    draw_rect_outline8_raw(painter, nx, ny, nw, nh, &nr, thick, r, g, b, a);
                 } else {
                     draw_rotated_cmd_cached(painter, slot, i, cur_xform, clip_stack, clip_depth);
                 }
@@ -1886,20 +1900,37 @@ static void on_canvas_paint(
                 {
                     break;
                 }
-                float radii[4];
+                GrRadii8 radii;
                 size_t off = 0u;
-                if (!gr_extract_radii4(slot, c, c->w, c->h, radii, &off)) {
+                if (!gr_extract_radii8(slot, c, c->w, c->h, &radii, &off)) {
                     break;
                 }
-                int cutout = ((c->flags & GR_DL_FLAG_SHADOW_CUTOUT) != 0u) ? 1 : 0;
+                int cutout = 0;
+                float cut_x = 0.0f, cut_y = 0.0f, cut_w = 0.0f, cut_h = 0.0f;
+                GrRadii8 cut_r = gr_radii8_zero();
+                if (!gr_decode_shadow_cutout(slot, c, off, &radii, &cutout, &cut_x, &cut_y, &cut_w, &cut_h, &cut_r)) {
+                    break;
+                }
                 if (aa_xform) {
-                    float nx, ny, nw, nh, nr[4];
-                    if (!gr_mat_transform_rect_aa(cur_xform, c->x, c->y, c->w, c->h, radii, &nx, &ny, &nw, &nh, nr)) {
+                    float nx, ny, nw, nh;
+                    GrRadii8 nr;
+                    if (!gr_mat_transform_rect_aa8(cur_xform, c->x, c->y, c->w, c->h, &radii, &nx, &ny, &nw, &nh, &nr)) {
                         break;
+                    }
+                    float ncx = nx, ncy = ny, ncw = nw, nch = nh;
+                    GrRadii8 ncr = nr;
+                    if (cutout) {
+                        if (!gr_mat_transform_rect_aa8(cur_xform, cut_x, cut_y, cut_w, cut_h, &cut_r, &ncx, &ncy, &ncw, &nch, &ncr)) {
+                            break;
+                        }
                     }
                     float sc = gr_sqrtf(gr_fabsf(cur_xform.a * cur_xform.d));
                     float blur = (c->p1 > 0.0f ? c->p1 : 0.0f) * (sc > 0.01f ? sc : 1.0f);
-                    draw_outer_shadow4(painter, nx, ny, nw, nh, nr, blur, cutout, r, g, b, a);
+                    draw_outer_shadow8(
+                        painter, nx, ny, nw, nh, &nr, blur, cutout,
+                        ncx - nx, ncy - ny, ncw, nch, &ncr,
+                        r, g, b, a
+                    );
                 } else {
                     draw_rotated_cmd_cached(painter, slot, i, cur_xform, clip_stack, clip_depth);
                 }
@@ -1913,9 +1944,9 @@ static void on_canvas_paint(
                 {
                     break;
                 }
-                float radii[4];
+                GrRadii8 radii;
                 size_t off = 0u;
-                if (!gr_extract_radii4(slot, c, c->w, c->h, radii, &off)) {
+                if (!gr_extract_radii8(slot, c, c->w, c->h, &radii, &off)) {
                     break;
                 }
                 float ox = 0.0f, oy = 0.0f, spread = 0.0f;
@@ -1936,14 +1967,15 @@ static void on_canvas_paint(
                     }
                 }
                 if (aa_xform) {
-                    float nx, ny, nw, nh, nr[4];
-                    if (!gr_mat_transform_rect_aa(cur_xform, c->x, c->y, c->w, c->h, radii, &nx, &ny, &nw, &nh, nr)) {
+                    float nx, ny, nw, nh;
+                    GrRadii8 nr;
+                    if (!gr_mat_transform_rect_aa8(cur_xform, c->x, c->y, c->w, c->h, &radii, &nx, &ny, &nw, &nh, &nr)) {
                         break;
                     }
                     float sc = gr_sqrtf(gr_fabsf(cur_xform.a * cur_xform.d));
                     float eff_sc = (sc > 0.01f) ? sc : 1.0f;
-                    draw_inset_shadow4(
-                        painter, nx, ny, nw, nh, nr,
+                    draw_inset_shadow8(
+                        painter, nx, ny, nw, nh, &nr,
                         ox * cur_xform.a, oy * cur_xform.d,
                         (c->p1 > 0.0f ? c->p1 : 0.0f) * eff_sc,
                         spread * eff_sc,
@@ -1963,18 +1995,19 @@ static void on_canvas_paint(
                     break;
                 }
                 if (aa_xform) {
-                    float radii[4];
+                    GrRadii8 radii;
                     GrGradientSpec gs;
-                    if (!gr_decode_gradient(slot, c, c->w, c->h, radii, &gs)) {
+                    if (!gr_decode_gradient(slot, c, c->w, c->h, &radii, &gs)) {
                         break;
                     }
-                    float nx, ny, nw, nh, nr[4];
-                    if (!gr_mat_transform_rect_aa(cur_xform, c->x, c->y, c->w, c->h, radii, &nx, &ny, &nw, &nh, nr)
+                    float nx, ny, nw, nh;
+                    GrRadii8 nr;
+                    if (!gr_mat_transform_rect_aa8(cur_xform, c->x, c->y, c->w, c->h, &radii, &nx, &ny, &nw, &nh, &nr)
                         || nw <= 0.0f || nh <= 0.0f)
                     {
                         break;
                     }
-                    GrRid tex = resolve_gradient_tex(nx, ny, nw, nh, nr, &gs, clip_stack, clip_depth);
+                    GrRid tex = resolve_gradient_tex(nx, ny, nw, nh, &nr, &gs, clip_stack, clip_depth);
                     if (rid_valid(tex)) {
                         g_gfx.api.Rdraw_image(painter, tex, nx, ny, nw, nh, 1.0f, 1.0f, 1.0f, 1.0f);
                     }
@@ -2080,9 +2113,10 @@ static void on_canvas_paint(
                     draw_rotated_cmd_cached(painter, slot, i, cur_xform, clip_stack, clip_depth);
                     break;
                 }
-                float zr[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-                float nx, ny, nw, nh, nr[4];
-                if (!gr_mat_transform_rect_aa(cur_xform, c->x, c->y, c->w, c->h, zr, &nx, &ny, &nw, &nh, nr)
+                GrRadii8 zr = gr_radii8_zero();
+                float nx, ny, nw, nh;
+                GrRadii8 nr;
+                if (!gr_mat_transform_rect_aa8(cur_xform, c->x, c->y, c->w, c->h, &zr, &nx, &ny, &nw, &nh, &nr)
                     || nw <= 0.0f || nh <= 0.0f)
                 {
                     break;
@@ -2114,17 +2148,18 @@ static void on_canvas_paint(
                 {
                     break;
                 }
-                float radii[4];
+                GrRadii8 radii;
                 size_t off = 0u;
-                if (!gr_extract_radii4(slot, c, c->w, c->h, radii, &off)) {
+                if (!gr_extract_radii8(slot, c, c->w, c->h, &radii, &off)) {
                     break;
                 }
                 if (aa_xform) {
-                    float nx, ny, nw, nh, nr[4];
-                    if (!gr_mat_transform_rect_aa(cur_xform, c->x, c->y, c->w, c->h, radii, &nx, &ny, &nw, &nh, nr)) {
+                    float nx, ny, nw, nh;
+                    GrRadii8 nr;
+                    if (!gr_mat_transform_rect_aa8(cur_xform, c->x, c->y, c->w, c->h, &radii, &nx, &ny, &nw, &nh, &nr)) {
                         break;
                     }
-                    draw_glass4_raw(painter, nx, ny, nw, nh, nr, r, g, b, a);
+                    draw_glass8_raw(painter, nx, ny, nw, nh, &nr, r, g, b, a);
                 } else {
                     float ax0, ay0, ax1, ay1;
                     gr_mat_transform_aabb(cur_xform, c->x, c->y, c->w, c->h, &ax0, &ay0, &ax1, &ay1);
@@ -2140,7 +2175,7 @@ static void on_canvas_paint(
 
             case GR_CMD_PUSH_CLIP: {
                 if (clip_depth < GR_MAX_CLIP_DEPTH) {
-                    float radii[4];
+                    GrRadii8 radii;
                     size_t off = 0u;
                     if (!gr_is_finite(c->x) || !gr_is_finite(c->y)
                         || !gr_is_finite(c->w) || !gr_is_finite(c->h))
@@ -2150,13 +2185,14 @@ static void on_canvas_paint(
                     }
                     float cw = (c->w > 0.0f) ? c->w : 0.0f;
                     float ch = (c->h > 0.0f) ? c->h : 0.0f;
-                    if (!gr_extract_radii4(slot, c, cw, ch, radii, &off)) {
+                    if (!gr_extract_radii8(slot, c, cw, ch, &radii, &off)) {
                         clip_overflow++;
                         break;
                     }
-                    float nx, ny, nw, nh, nr[4];
+                    float nx, ny, nw, nh;
+                    GrRadii8 nr = gr_radii8_zero();
                     if (aa_xform) {
-                        if (!gr_mat_transform_rect_aa(cur_xform, c->x, c->y, cw, ch, radii, &nx, &ny, &nw, &nh, nr)) {
+                        if (!gr_mat_transform_rect_aa8(cur_xform, c->x, c->y, cw, ch, &radii, &nx, &ny, &nw, &nh, &nr)) {
                             clip_overflow++;
                             break;
                         }
@@ -2164,18 +2200,17 @@ static void on_canvas_paint(
                         float ax0, ay0, ax1, ay1;
                         gr_mat_transform_aabb(cur_xform, c->x, c->y, cw, ch, &ax0, &ay0, &ax1, &ay1);
                         nx = ax0; ny = ay0; nw = ax1 - ax0; nh = ay1 - ay0;
-                        nr[0] = nr[1] = nr[2] = nr[3] = 0.0f;
                         if (!gr_is_finite(nx) || !gr_is_finite(ny) || !gr_is_finite(nw) || !gr_is_finite(nh)) {
                             clip_overflow++;
                             break;
                         }
                     }
-                    int has_r = (gr_radii4_max(nr) > 0.25f) ? 1 : 0;
+                    int has_r = (gr_radii8_max(&nr) > 0.25f) ? 1 : 0;
                     clip_stack[clip_depth].x = nx;
                     clip_stack[clip_depth].y = ny;
                     clip_stack[clip_depth].w = nw;
                     clip_stack[clip_depth].h = nh;
-                    memcpy(clip_stack[clip_depth].radii, nr, sizeof(nr));
+                    clip_stack[clip_depth].radii = nr;
                     clip_stack[clip_depth].has_radius = has_r;
                     if (has_r) {
                         rounded_clip_count++;
@@ -3138,6 +3173,7 @@ void goose_raven_set_window_clear_color(uint32_t handle, uint32_t rgba) {
     if (!slot) {
         return;
     }
+    slot->clear_rgba = rgba;
     float r, g, b, a;
     unpack_rgba(rgba, &r, &g, &b, &a);
     g_gfx.api.Rwindow_set_clear_color(slot->window_id, r, g, b, a);
