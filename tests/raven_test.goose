@@ -1790,6 +1790,211 @@ fn test_v050_vulkan_and_null_verification(t: lit::T&) {
     raven::texture_destroy(quad_tex);
 }
 
+fn push_v051_gradient_aa_scene(dl: raven::DisplayList&) {
+    let no_r = raven::CornerRadii { .. };
+
+    // 1. 45deg repeating hard-stop linear gradient (200x100 at 10,10):
+    //    repeating-linear-gradient(45deg, #1d4ed8 0px, #1d4ed8 14px, #93c5fd 14px, #93c5fd 28px)
+    //    grad_len = (200 + 100) / sqrt(2) = 212.132034
+    let inv_gl: f32 = 1.0 / 212.132034;
+    let diag_stops: raven::GradientStop[4] = [
+        raven::GradientStop { pos: 0.0, rgba: 0x1D4ED8FF },
+        raven::GradientStop { pos: 14.0 * inv_gl, rgba: 0x1D4ED8FF },
+        raven::GradientStop { pos: 14.0 * inv_gl, rgba: 0x93C5FDFF },
+        raven::GradientStop { pos: 28.0 * inv_gl, rgba: 0x93C5FDFF },
+    ];
+    let _ = raven::dl_push_gradient(
+        dl, 10.0, 10.0, 200.0, 100.0, raven::GradientKind.RepeatingLinear, 45.0, no_r, diag_stops[..],
+    );
+
+    // 2. Axis-aligned 90deg integer hard-stop linear gradient (100x60 at 220,10): exact crisp edge at x=50.
+    let axis_stops: raven::GradientStop[4] = [
+        raven::GradientStop { pos: 0.0, rgba: 0xFF0000FF },
+        raven::GradientStop { pos: 0.5, rgba: 0xFF0000FF },
+        raven::GradientStop { pos: 0.5, rgba: 0x0000FFFF },
+        raven::GradientStop { pos: 1.0, rgba: 0x0000FFFF },
+    ];
+    let _ = raven::dl_push_gradient(
+        dl, 220.0, 10.0, 100.0, 60.0, raven::GradientKind.Linear, 90.0, no_r, axis_stops[..],
+    );
+
+    // 3. Repeating hard-stop radial gradient (120x120 at 10,130, r=60px, 15px red / 15px blue rings).
+    let rad_stops: raven::GradientStop[4] = [
+        raven::GradientStop { pos: 0.0, rgba: 0xFF0000FF },
+        raven::GradientStop { pos: 0.25, rgba: 0xFF0000FF },
+        raven::GradientStop { pos: 0.25, rgba: 0x0000FFFF },
+        raven::GradientStop { pos: 0.5, rgba: 0x0000FFFF },
+    ];
+    let rgeom = raven::RadialGradientGeom { cx: 0.5, cy: 0.5, rx: 0.5, ry: 0.5, explicit: true };
+    let _ = raven::dl_push_gradient(
+        dl, 10.0, 130.0, 120.0, 120.0, raven::GradientKind.RepeatingRadial, 0.0, no_r, rad_stops[..],
+        1.0, rgeom,
+    );
+
+    // 4. GPU 2-stop repeating linear (45deg) and repeating radial (center-protected wrap AA).
+    let rep2_lin: raven::GradientStop[2] = [
+        raven::GradientStop { pos: 0.0, rgba: 0xFF0000FF },
+        raven::GradientStop { pos: 0.2, rgba: 0x0000FFFF },
+    ];
+    let _ = raven::dl_push_gradient(
+        dl, 150.0, 130.0, 120.0, 120.0, raven::GradientKind.RepeatingLinear, 45.0, no_r, rep2_lin[..],
+    );
+    let rep2_rad: raven::GradientStop[2] = [
+        raven::GradientStop { pos: 0.0, rgba: 0xFF0000FF },
+        raven::GradientStop { pos: 0.4, rgba: 0x0000FFFF },
+    ];
+    let _ = raven::dl_push_gradient(
+        dl, 280.0, 130.0, 90.0, 90.0, raven::GradientKind.RepeatingRadial, 0.0, no_r, rep2_rad[..],
+        1.0, rgeom,
+    );
+}
+
+fn check_v051_diag_stripe_aa(t: lit::T&, cap: const u8[:], cw: i32) {
+    var dark_cnt:  i32 = 0;
+    var light_cnt: i32 = 0;
+    var aa_cnt:    i32 = 0;
+    var bad_cnt:   i32 = 0;
+    for y in 12..108 {
+        for x in 12..208 {
+            let r, g, b, _ = px_at(cap, cw, x as! i32, y as! i32);
+            if r >= 27 && r <= 31 && g >= 76 && g <= 80 && b >= 214 && b <= 218 {
+                dark_cnt += 1;
+            } else if r >= 145 && r <= 149 && g >= 195 && g <= 199 && b >= 251 {
+                light_cnt += 1;
+            } else if r > 35 && r < 140 && g > 85 && g < 190 && b >= 218 && b <= 252 {
+                aa_cnt += 1;
+            } else if r < 25 || r > 152 || g < 74 || g > 202 || b < 212 {
+                bad_cnt += 1;
+            }
+        }
+    }
+    t.assert_true(dark_cnt > 4000, "45deg repeating gradient dark stripe interiors stay pure #1d4ed8");
+    t.assert_true(light_cnt > 4000, "45deg repeating gradient light stripe interiors stay pure #93c5fd");
+    t.assert_true(aa_cnt > 250, "45deg repeating gradient renders antialiased diagonal seam pixels");
+    t.assert_eq(bad_cnt, 0, "45deg repeating gradient produces zero out-of-range pixels");
+
+    // Along y=60, every dark<->light stripe transition must pass through >= 1 intermediate AA pixel.
+    var prev_state: i32 = 0;
+    var hard_jumps: i32 = 0;
+    var aa_seams:   i32 = 0;
+    for x in 12..208 {
+        let r, _, _, _ = px_at(cap, cw, x as! i32, 60);
+        let st: i32 = if r <= 32 { 1 } else if r >= 144 { 2 } else { 3 };
+        if (prev_state == 1 && st == 2) || (prev_state == 2 && st == 1) {
+            hard_jumps += 1;
+        }
+        if st == 3 && prev_state != 3 {
+            aa_seams += 1;
+        }
+        prev_state = st;
+    }
+    t.assert_eq(hard_jumps, 0, "45deg repeating gradient has zero un-antialiased hard jumps on scanline");
+    t.assert_true(aa_seams >= 8, "both interior hard-stop and repeating wrap seams are antialiased");
+}
+
+fn check_v051_axis_and_radial_aa(t: lit::T&, cap: const u8[:], cw: i32) {
+    // Axis-aligned 90deg integer hard stop at x = 220 + 50 = 270 stays razor crisp.
+    let al_r, _, al_b, _ = px_at(cap, cw, 269, 40);
+    let ar_r, _, ar_b, _ = px_at(cap, cw, 270, 40);
+    t.assert_true(al_r > 250 && al_b < 5, "axis-aligned integer hard stop left pixel is pure red");
+    t.assert_true(ar_b > 250 && ar_r < 5, "axis-aligned integer hard stop right pixel is pure blue");
+
+    // Repeating radial hard-stop gradient: center stays pure red, rings alternate, diagonal seams AA.
+    let rc_r, _, rc_b, _ = px_at(cap, cw, 70, 190);
+    let rm_r, _, rm_b, _ = px_at(cap, cw, 92, 190);
+    let ro_r, _, ro_b, _ = px_at(cap, cw, 108, 190);
+    t.assert_true(rc_r > 250 && rc_b < 5, "repeating radial center stays pure red without wrap bleed");
+    t.assert_true(rm_b > 250 && rm_r < 5, "repeating radial second ring interior is pure blue");
+    t.assert_true(ro_r > 250 && ro_b < 5, "repeating radial third ring interior is pure red");
+
+    var hard_ring_aa: i32 = 0;
+    var wrap_ring_aa: i32 = 0;
+    for y in 134..246 {
+        for x in 14..126 {
+            let r, _, b, _ = px_at(cap, cw, x as! i32, y as! i32);
+            if r > 30 && b > 30 {
+                let dx:    f32 = x + 0.5 - 70.0;
+                let dy:    f32 = y + 0.5 - 190.0;
+                let dist2: f32 = dx * dx + dy * dy;
+                if dist2 >= 169.0 && dist2 <= 289.0 {
+                    hard_ring_aa += 1;
+                } else if dist2 >= 784.0 && dist2 <= 1024.0 {
+                    wrap_ring_aa += 1;
+                }
+            }
+        }
+    }
+    t.assert_true(hard_ring_aa >= 40, "repeating radial 15px hard-stop ring has smooth AA circumference");
+    t.assert_true(wrap_ring_aa >= 80, "repeating radial 30px wrap ring has smooth AA circumference");
+
+    // GPU 2-stop repeating linear shader (45deg at 150,130,120,120): zero hard blue->red wrap jumps.
+    var gpu_wrap_jumps: i32 = 0;
+    var gpu_wrap_seen:  i32 = 0;
+    var prev_state:     i32 = 0;
+    for x in 152..268 {
+        let r, _, b, _ = px_at(cap, cw, x as! i32, 190);
+        let st: i32 = if b > 200 && r < 55 { 1 } else if r > 200 && b < 55 { 2 } else { 3 };
+        if prev_state == 1 && st == 2 {
+            gpu_wrap_jumps += 1;
+        }
+        if prev_state == 3 && st == 2 {
+            gpu_wrap_seen += 1;
+        }
+        prev_state = st;
+    }
+    t.assert_eq(gpu_wrap_jumps, 0, "GPU 2-stop repeating linear shader has zero hard wrap jumps");
+    t.assert_true(gpu_wrap_seen >= 2, "GPU 2-stop repeating linear shader renders antialiased wrap seams");
+
+    // GPU 2-stop repeating radial shader: center remains pure red (u < h protected).
+    let g2_r, _, g2_b, _ = px_at(cap, cw, 325, 175);
+    t.assert_true(g2_r > 240 && g2_b < 15, "GPU 2-stop repeating radial center stays pure red");
+}
+
+fn test_v051_gradient_hardstop_aa(t: lit::T&) {
+    let cfg = raven::GfxConfig {
+        backend:               raven::GfxBackend.Vulkan,
+        headless:              false,
+        disable_vsync:         true,
+        disable_render_thread: true,
+        ui_scale:              1.0,
+    };
+    let ierr = raven::gfx_init(cfg);
+    if ierr != raven::GfxError.Ok {
+        lit::skip(t, "Vulkan backend unavailable; v0.5.1 gradient AA pixel test skipped");
+        return;
+    }
+    defer raven::gfx_shutdown();
+    raven::error_capture_enable(true);
+
+    var win, werr = raven::create_canvas_window_ex("v0.5.1 Grad AA", 384, 280, raven::WIN_FLAG_HIDDEN);
+    if werr != raven::GfxError.Ok {
+        lit::skip(t, "Hidden Vulkan window unavailable; v0.5.1 gradient AA pixel test skipped");
+        return;
+    }
+    raven::set_window_clear_color(win, 0x000000FF);
+
+    var dl = raven::DisplayList { .. };
+    raven::init_display_list(dl);
+    push_v051_gradient_aa_scene(dl);
+    t.assert_true(raven::submit_display_list(win, dl) == raven::GfxError.Ok, "v0.5.1 GPU submit ok");
+    t.assert_true(raven::gfx_draw_frame(), "v0.5.1 GPU draw_frame ok");
+
+    var err_code: i32     = 0;
+    var err_sev:  i32     = 0;
+    var err_buf:  u8[256] = [0; 256];
+    let _, has_err = raven::poll_error(err_code, err_sev, err_buf[..]);
+    t.assert_false(has_err, "v0.5.1 gradient shaders compiled & ran with zero Raven errors");
+
+    var cap: u8[>..] = [];
+    let cw, ch, cok = raven::capture_window_rgba(win, cap);
+    if !cok || cw < 380 || ch < 260 {
+        lit::skip(t, "Vulkan capture unavailable");
+        return;
+    }
+    check_v051_diag_stripe_aa(t, cap[..], cw);
+    check_v051_axis_and_radial_aa(t, cap[..], cw);
+}
+
 fn main() {
     var runner = lit::new_runner("goose-raven Standalone Bridge Suite", lit::Verbosity.Verbose);
     lit::run_case(runner, "1. DisplayList Primitives & Clear", test_display_list_primitives);
@@ -1806,6 +2011,7 @@ fn main() {
     lit::run_case(runner, "12. v0.4.0 Vulkan Pixel Verification", test_v040_vulkan_pixel_verification);
     lit::run_case(runner, "13. v0.5.0 Builders & Limits (32 Stops, Drop-Shadow)", test_v050_builders_and_limits);
     lit::run_case(runner, "14. v0.5.0 Vulkan GPU Shaders & Pixel Verification", test_v050_vulkan_and_null_verification);
+    lit::run_case(runner, "15. v0.5.1 Gradient Hard-Stop & Repeating Seam AA", test_v051_gradient_hardstop_aa);
     let ok = lit::finish(runner);
     assert(ok);
 }
