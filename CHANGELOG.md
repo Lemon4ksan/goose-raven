@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.5.0](https://github.com/Lemon4ksan/goose-raven/compare/v0.4.0...v0.5.0) (2026-12-14)
+
+
+### Features
+
+* **compositor:** add v0.5.0 Vulkan SPIR-V shaders, drop-shadow filter, 32-stop gradients, blur border clamp, and negative-scale flip ([#8](https://github.com/Lemon4ksan/goose-raven/issues/8)) ([750639b](https://github.com/Lemon4ksan/goose-raven/commit/750639b647caba7bcd3036f63fbdf2d7c0089b7b))
+
 ## [0.4.0](https://github.com/Lemon4ksan/goose-raven/compare/v0.3.0...v0.4.0) (2026-12-13)
 
 
