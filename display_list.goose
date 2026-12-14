@@ -42,21 +42,22 @@ const LAYER_MODE_COLOR_MATRIX: u32 = 2;
 const LAYER_MODE_BACKDROP:     u32 = 3;
 const LAYER_MODE_FILTER_CHAIN: u32 = 4;
 
-const FILTER_OP_BLUR:       u32 = 1;
-const FILTER_OP_GRAYSCALE:  u32 = 2;
-const FILTER_OP_BRIGHTNESS: u32 = 3;
-const FILTER_OP_CONTRAST:   u32 = 4;
-const FILTER_OP_INVERT:     u32 = 5;
-const FILTER_OP_SEPIA:      u32 = 6;
-const FILTER_OP_SATURATE:   u32 = 7;
-const FILTER_OP_HUE_ROTATE: u32 = 8;
-const FILTER_OP_OPACITY:    u32 = 9;
-const MAX_FILTER_OPS:       i64 = 8;
+const FILTER_OP_BLUR:        u32 = 1;
+const FILTER_OP_GRAYSCALE:   u32 = 2;
+const FILTER_OP_BRIGHTNESS:  u32 = 3;
+const FILTER_OP_CONTRAST:    u32 = 4;
+const FILTER_OP_INVERT:      u32 = 5;
+const FILTER_OP_SEPIA:       u32 = 6;
+const FILTER_OP_SATURATE:    u32 = 7;
+const FILTER_OP_HUE_ROTATE:  u32 = 8;
+const FILTER_OP_OPACITY:     u32 = 9;
+const FILTER_OP_DROP_SHADOW: u32 = 10;
+const MAX_FILTER_OPS:        i64 = 8;
 
 const MAX_DISPLAY_CLIP_DEPTH:      u32 = 64;
 const MAX_DISPLAY_TRANSFORM_DEPTH: u32 = 32;
 const MAX_DISPLAY_LAYER_DEPTH:     u32 = 16;
-const MAX_GRADIENT_STOPS:          i64 = 8;
+const MAX_GRADIENT_STOPS:          i64 = 32;
 const MAX_RGBA_BYTES:              i64 = 67108864;
 
 enum GfxError {
@@ -103,6 +104,7 @@ struct FilterOp {
     p0:   f32 = 0.0,
     p1:   f32 = 0.0,
     p2:   f32 = 0.0,
+    rgba: u32 = 0,
 }
 
 struct GradientStop {
@@ -361,13 +363,25 @@ fn dl_filter_ops_valid(ops: const FilterOp[:]) -> bool {
     guard ops.len >= 0 && ops.len <= MAX_FILTER_OPS else { return false; }
     for i in 0..ops.len {
         let op = ops[i];
-        guard op.kind >= FILTER_OP_BLUR && op.kind <= FILTER_OP_OPACITY
+        guard op.kind >= FILTER_OP_BLUR && op.kind <= FILTER_OP_DROP_SHADOW
             && dl_is_finite_f32(op.p0) && dl_is_finite_f32(op.p1) && dl_is_finite_f32(op.p2)
         else {
             return false;
         }
+        if op.kind == FILTER_OP_DROP_SHADOW && op.p2 < 0.0 {
+            return false;
+        }
     }
     return true;
+}
+
+fn dl_filter_ops_sideband_bytes(ops: const FilterOp[:]) -> i64 {
+    if ops.len == 0 { return 0; }
+    var total: i64 = 4;
+    for i in 0..ops.len {
+        total += if ops[i].kind == FILTER_OP_DROP_SHADOW { 20 } else { 16 };
+    }
+    return total;
 }
 
 fn dl_append_filter_ops(buf: u8[>..]&, ops: const FilterOp[:]) {
@@ -381,6 +395,9 @@ fn dl_append_filter_ops(buf: u8[>..]&, ops: const FilterOp[:]) {
         binary::write_f32le(buf, op.p0);
         binary::write_f32le(buf, op.p1);
         binary::write_f32le(buf, op.p2);
+        if op.kind == FILTER_OP_DROP_SHADOW {
+            binary::write_u32le(buf, op.rgba);
+        }
     }
 }
 
@@ -1555,7 +1572,7 @@ fn dl_push_layer_filter_chain(
     }
     guard dl_layer_depth_ok(dl) else { return GfxError.LimitExceeded; }
     let cr, rflag, rbytes = dl_layer_radii_meta(radii, w, h);
-    let extra = rbytes + 4 + ops.len * 16;
+    let extra = rbytes + dl_filter_ops_sideband_bytes(ops);
     let rerr = dl_reserve_sideband(dl, extra);
     guard rerr == GfxError.Ok else { return rerr; }
     let start = dl.text_buf.len as! u32;
@@ -1597,7 +1614,7 @@ fn dl_push_layer_backdrop(
     }
     guard dl_layer_depth_ok(dl) else { return GfxError.LimitExceeded; }
     let cr, rflag, rbytes = dl_layer_radii_meta(radii, w, h);
-    let fc_bytes: i64 = if ops.len > 0 { 4 + ops.len * 16 } else { 0 };
+    let fc_bytes: i64 = dl_filter_ops_sideband_bytes(ops);
     let extra = rbytes + fc_bytes;
     let rerr = dl_reserve_sideband(dl, extra);
     guard rerr == GfxError.Ok else { return rerr; }

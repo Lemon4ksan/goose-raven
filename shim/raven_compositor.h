@@ -498,29 +498,224 @@ static int gr_mat_transform_rect_aa8(
 }
 
 // ============================================================================
-// Vulkan SPIR-V GPU rounded-image / UV-subrect shader helper
+// Vulkan SPIR-V GPU fragment shader helpers (`Rshader_create` + `Rdraw_shader`)
 // ============================================================================
 
-static GrRid ensure_vulkan_image_uv_shader(void) {
+static GrRid ensure_vulkan_shader(
+    const uint32_t *spv,
+    size_t          spv_bytes,
+    GrRid          *slot_id,
+    int            *tried_flag
+) {
     if (!g_gfx.use_vulkan_shaders) {
         return GR_R_INVALID_ID;
     }
-    if (rid_valid(g_gfx.shader_image_uv)) {
-        return g_gfx.shader_image_uv;
+    if (rid_valid(*slot_id)) {
+        return *slot_id;
     }
-    if (g_gfx.shader_image_uv_tried) {
+    if (*tried_flag) {
         return GR_R_INVALID_ID;
     }
-    g_gfx.shader_image_uv_tried = 1;
-    GrRid sh = g_gfx.api.Rshader_create(g_gr_spv_image_uv, sizeof(g_gr_spv_image_uv), 0u);
+    *tried_flag = 1;
+    GrRid sh = g_gfx.api.Rshader_create(spv, spv_bytes, 0u);
     if (rid_valid(sh) && g_gfx.api.Rshader_is_valid(sh)) {
-        g_gfx.shader_image_uv = sh;
+        *slot_id = sh;
         return sh;
     }
     if (rid_valid(sh)) {
         g_gfx.api.Rshader_destroy(sh);
     }
     return GR_R_INVALID_ID;
+}
+
+static GrRid ensure_vulkan_image_uv_shader(void) {
+    return ensure_vulkan_shader(
+        g_gr_spv_image_uv, sizeof(g_gr_spv_image_uv),
+        &g_gfx.shader_image_uv, &g_gfx.shader_image_uv_tried
+    );
+}
+
+static GrRid ensure_vulkan_round_rect_shader(void) {
+    return ensure_vulkan_shader(
+        g_gr_spv_round_rect, sizeof(g_gr_spv_round_rect),
+        &g_gfx.shader_round_rect, &g_gfx.shader_round_rect_tried
+    );
+}
+
+static GrRid ensure_vulkan_grad_linear_shader(void) {
+    return ensure_vulkan_shader(
+        g_gr_spv_grad_linear, sizeof(g_gr_spv_grad_linear),
+        &g_gfx.shader_grad_linear, &g_gfx.shader_grad_linear_tried
+    );
+}
+
+static GrRid ensure_vulkan_grad_radial_shader(void) {
+    return ensure_vulkan_shader(
+        g_gr_spv_grad_radial, sizeof(g_gr_spv_grad_radial),
+        &g_gfx.shader_grad_radial, &g_gfx.shader_grad_radial_tried
+    );
+}
+
+static GrRid ensure_vulkan_shadow_shader(void) {
+    return ensure_vulkan_shader(
+        g_gr_spv_shadow, sizeof(g_gr_spv_shadow),
+        &g_gfx.shader_shadow, &g_gfx.shader_shadow_tried
+    );
+}
+
+static float gr_pack_radii_pair(float rx, float ry, float w, float h) {
+    uint32_t qx = (uint32_t)gr_clampf((rx / w) * 4092.0f + 0.5f, 0.0f, 4092.0f);
+    uint32_t qy = (uint32_t)gr_clampf((ry / h) * 4092.0f + 0.5f, 0.0f, 4092.0f);
+    return (float)(qx * 4096u + qy);
+}
+
+static int try_draw_round_rect_gpu(
+    GrRPainter     *painter,
+    float           x,
+    float           y,
+    float           w,
+    float           h,
+    const GrRadii8 *radii,
+    float           outline_thick,
+    float           r,
+    float           g,
+    float           b,
+    float           a
+) {
+    if (w <= 0.0f || h <= 0.0f) {
+        return 0;
+    }
+    GrRid sh = ensure_vulkan_round_rect_shader();
+    if (!rid_valid(sh)) {
+        return 0;
+    }
+    RavenShaderLookArg look;
+    g_gfx.api.Rshader_look_init(&look);
+    look.color[0] = r;
+    look.color[1] = g;
+    look.color[2] = b;
+    look.color[3] = a;
+    look.radius = (outline_thick > 0.0f) ? gr_minf(outline_thick, gr_minf(w, h) * 0.5f) : 0.0f;
+    for (int i = 0; i < 4; i++) {
+        look.params[i] = gr_pack_radii_pair(radii->rx[i], radii->ry[i], w, h);
+    }
+    look.animate = GR_R_FALSE;
+    look.pointer = GR_R_FALSE;
+    g_gfx.api.Rdraw_shader(painter, sh, x, y, w, h, &look);
+    return 1;
+}
+
+static int try_draw_outer_shadow_gpu(
+    GrRPainter     *painter,
+    float           x,
+    float           y,
+    float           w,
+    float           h,
+    const GrRadii8 *radii,
+    float           blur,
+    float           pad,
+    int             cutout,
+    float           cut_ox,
+    float           cut_oy,
+    float           cut_w,
+    float           cut_h,
+    const GrRadii8 *cut_r,
+    float           r,
+    float           g,
+    float           b,
+    float           a
+) {
+    if (blur <= 0.5f || !gr_radii8_is_uniform_circular(radii)) {
+        return 0;
+    }
+    if (cutout) {
+        if (!cut_r || gr_fabsf(cut_ox) > 0.01f || gr_fabsf(cut_oy) > 0.01f
+            || gr_fabsf(cut_w - w) > 0.01f || gr_fabsf(cut_h - h) > 0.01f
+            || !gr_radii8_is_uniform_circular(cut_r)
+            || gr_fabsf(cut_r->rx[0] - radii->rx[0]) > 0.01f)
+        {
+            return 0;
+        }
+    }
+    float tot_w = w + 2.0f * pad;
+    float tot_h = h + 2.0f * pad;
+    if (!gr_is_finite(tot_w) || !gr_is_finite(tot_h) || tot_w <= 0.0f || tot_h <= 0.0f) {
+        return 0;
+    }
+    GrRid sh = ensure_vulkan_shadow_shader();
+    if (!rid_valid(sh)) {
+        return 0;
+    }
+    RavenShaderLookArg look;
+    g_gfx.api.Rshader_look_init(&look);
+    look.color[0] = r;
+    look.color[1] = g;
+    look.color[2] = b;
+    look.color[3] = a;
+    look.color2[0] = cutout ? 0.5f : 0.0f;
+    look.color2[1] = 0.5f;
+    look.color2[2] = 0.5f;
+    look.color2[3] = 1.0f;
+    look.radius = 0.0f;
+    look.params[0] = pad / tot_w;
+    look.params[1] = pad / tot_h;
+    look.params[2] = radii->rx[0] / tot_w;
+    look.params[3] = (blur * 0.5f) / tot_w;
+    look.animate = GR_R_FALSE;
+    look.pointer = GR_R_FALSE;
+    g_gfx.api.Rdraw_shader(painter, sh, x - pad, y - pad, tot_w, tot_h, &look);
+    return 1;
+}
+
+static int try_draw_inset_shadow_gpu(
+    GrRPainter     *painter,
+    float           x,
+    float           y,
+    float           w,
+    float           h,
+    const GrRadii8 *radii,
+    float           ox,
+    float           oy,
+    float           blur,
+    float           spread,
+    float           r,
+    float           g,
+    float           b,
+    float           a
+) {
+    if (blur <= 0.5f || !gr_radii8_is_uniform_circular(radii)) {
+        return 0;
+    }
+    if (spread < 0.0f || w - 2.0f * spread <= 0.0f || h - 2.0f * spread <= 0.0f) {
+        return 0;
+    }
+    if (gr_fabsf(ox) > w || gr_fabsf(oy) > h) {
+        return 0;
+    }
+    GrRid sh = ensure_vulkan_shadow_shader();
+    if (!rid_valid(sh)) {
+        return 0;
+    }
+    float hr = (radii->rx[0] > 0.0f) ? gr_maxf(0.0f, radii->rx[0] - spread) : 0.0f;
+    RavenShaderLookArg look;
+    g_gfx.api.Rshader_look_init(&look);
+    look.color[0] = r;
+    look.color[1] = g;
+    look.color[2] = b;
+    look.color[3] = a;
+    look.color2[0] = 1.0f;
+    look.color2[1] = 0.5f + ox / (2.0f * w);
+    look.color2[2] = 0.5f + oy / (2.0f * h);
+    look.color2[3] = 1.0f;
+    look.radius = radii->rx[0];
+    look.params[0] = spread / w;
+    look.params[1] = spread / h;
+    look.params[2] = hr / w;
+    look.params[3] = (blur * 0.5f) / w;
+    look.animate = GR_R_FALSE;
+    look.pointer = GR_R_FALSE;
+    g_gfx.api.Rdraw_shader(painter, sh, x, y, w, h, &look);
+    return 1;
 }
 
 static int try_draw_image_uv_gpu(
@@ -739,6 +934,9 @@ static void draw_rect8_raw(
         g_gfx.api.Rdraw_rect(painter, x, y, w, h, radii->rx[0], r, g, b, a);
         return;
     }
+    if (try_draw_round_rect_gpu(painter, x, y, w, h, radii, 0.0f, r, g, b, a)) {
+        return;
+    }
     float half_min = gr_minf(w, h) * 0.5f;
     if (gr_radii8_is_circular(radii) && gr_radii8_max(radii) <= half_min + 0.01f) {
         float hw = w * 0.5f;
@@ -780,6 +978,9 @@ static void draw_rect_outline8_raw(
     }
     if (gr_radii8_is_uniform_circular(radii)) {
         g_gfx.api.Rdraw_rect_outline(painter, x, y, w, h, radii->rx[0], thick, r, g, b, a);
+        return;
+    }
+    if (try_draw_round_rect_gpu(painter, x, y, w, h, radii, thick, r, g, b, a)) {
         return;
     }
     float half_min = gr_minf(w, h) * 0.5f;
@@ -1513,6 +1714,12 @@ static void draw_outer_shadow8(
     if (pad_px > 128) { pad_px = 128; }
     float pad = (float)pad_px;
 
+    if (try_draw_outer_shadow_gpu(
+        painter, x, y, w, h, radii, b_clamped, pad, cutout,
+        cut_ox, cut_oy, cut_w, cut_h, cut_r, r, g, b, a
+    )) {
+        return;
+    }
     GrRid tex = resolve_shadow8_tex(
         w, h, radii, b_clamped, pad_px, 0, cutout,
         cut_ox, cut_oy, cut_w, cut_h, cut_r,
@@ -1550,6 +1757,11 @@ static void draw_inset_shadow8(
         return;
     }
     float b_clamped = (blur > 0.0f) ? gr_minf(blur, 256.0f) : 0.0f;
+    if (try_draw_inset_shadow_gpu(
+        painter, x, y, w, h, radii, ox, oy, b_clamped, spread, r, g, b, a
+    )) {
+        return;
+    }
     GrRid tex = resolve_shadow8_tex(
         w, h, radii, b_clamped, 0, 1, 0,
         0.0f, 0.0f, 0.0f, 0.0f, NULL,
@@ -1577,6 +1789,106 @@ typedef struct {
     float    stop_pos[GR_MAX_GRADIENT_STOPS];
     uint32_t stop_rgba[GR_MAX_GRADIENT_STOPS];
 } GrGradientSpec;
+
+static int try_draw_gradient_gpu(
+    GrRPainter           *painter,
+    float                 x,
+    float                 y,
+    float                 w,
+    float                 h,
+    const GrRadii8       *radii,
+    const GrGradientSpec *g,
+    const GrClipEntry    *clips,
+    int                   clip_depth
+) {
+    if (g->stop_count != 2 || !gr_radii8_is_uniform_circular(radii)) {
+        return 0;
+    }
+    for (int i = 0; i < clip_depth; i++) {
+        if (!clips[i].has_radius) { continue; }
+        float cr_max = gr_radii8_max(&clips[i].radii);
+        float rx = clips[i].x - x;
+        float ry = clips[i].y - y;
+        if ((rx + cr_max <= 0.0f && rx + clips[i].w - cr_max >= w)
+            || (ry + cr_max <= 0.0f && ry + clips[i].h - cr_max >= h))
+        {
+            continue;
+        }
+        return 0;
+    }
+    float p0 = g->stop_pos[0];
+    float p1 = g->stop_pos[1];
+    float span = p1 - p0;
+    if (!gr_is_finite(span) || span <= 1e-5f) {
+        return 0;
+    }
+
+    float r0, g0, b0, a0, r1, g1, b1, a1;
+    unpack_rgba(g->stop_rgba[0], &r0, &g0, &b0, &a0);
+    unpack_rgba(g->stop_rgba[1], &r1, &g1, &b1, &a1);
+    a0 *= g->opacity;
+    a1 *= g->opacity;
+
+    RavenShaderLookArg look;
+    g_gfx.api.Rshader_look_init(&look);
+    look.color[0] = r0;
+    look.color[1] = g0;
+    look.color[2] = b0;
+    look.color[3] = a0;
+    look.color2[0] = r1;
+    look.color2[1] = g1;
+    look.color2[2] = b1;
+    look.color2[3] = a1;
+    look.radius = radii->rx[0];
+    look.animate = GR_R_FALSE;
+    look.pointer = GR_R_FALSE;
+
+    GrRid sh = GR_R_INVALID_ID;
+    if (!g->is_radial) {
+        float s_ang = 0.0f, c_ang = 1.0f;
+        gr_sin_cos_deg(g->angle_deg, &s_ang, &c_ang);
+        float dx = s_ang;
+        float dy = -c_ang;
+        float grad_len = gr_fabsf(w * dx) + gr_fabsf(h * dy);
+        if (!gr_is_finite(grad_len) || grad_len <= 1e-5f) {
+            return 0;
+        }
+        float inv_len = 1.0f / grad_len;
+        float inv_span = 1.0f / span;
+        look.params[0] = (w * dx * inv_len) * inv_span;
+        look.params[1] = (h * dy * inv_len) * inv_span;
+        look.params[2] = (0.5f - 0.5f * (w * dx + h * dy) * inv_len - p0) * inv_span;
+        look.params[3] = g->repeating ? 1.0f : 0.0f;
+        if (!gr_is_finite(look.params[0]) || !gr_is_finite(look.params[1])
+            || !gr_is_finite(look.params[2]))
+        {
+            return 0;
+        }
+        sh = ensure_vulkan_grad_linear_shader();
+    } else {
+        if (gr_fabsf(p0) > 1e-4f || p1 <= 1e-5f) {
+            return 0;
+        }
+        float rx_eff = g->rx * p1;
+        float ry_eff = g->ry * p1;
+        if (!gr_is_finite(rx_eff) || !gr_is_finite(ry_eff) || rx_eff <= 1e-5f || ry_eff <= 1e-5f) {
+            return 0;
+        }
+        look.params[0] = g->cx;
+        look.params[1] = g->cy;
+        look.params[2] = g->repeating ? (-1.0f / rx_eff) : (1.0f / rx_eff);
+        look.params[3] = 1.0f / ry_eff;
+        if (!gr_is_finite(look.params[2]) || !gr_is_finite(look.params[3])) {
+            return 0;
+        }
+        sh = ensure_vulkan_grad_radial_shader();
+    }
+    if (!rid_valid(sh)) {
+        return 0;
+    }
+    g_gfx.api.Rdraw_shader(painter, sh, x, y, w, h, &look);
+    return 1;
+}
 
 static int gr_decode_gradient(
     const GrWindowSlot *slot,
@@ -2449,24 +2761,179 @@ static void gr_soft_apply_color_matrix(GrSoftBuf *buf, const float m[20]) {
     }
 }
 
-static float gr_filter_chain_max_blur(const uint8_t *sb, size_t sb_len) {
-    if (!sb || sb_len < 4u) {
-        return 0.0f;
+static void gr_soft_apply_box_blur_alpha(
+    float *alpha,
+    int    w,
+    int    h,
+    float  scale_x,
+    float  scale_y,
+    float  blur_radius_px
+) {
+    if (blur_radius_px <= 0.5f || w <= 1 || h <= 1) {
+        return;
     }
-    int count = (int)sb[0];
-    if (count <= 0 || count > 8 || sb_len - 4u < (size_t)count * 16u) {
-        return 0.0f;
+    int rad_x = (int)gr_clampf(blur_radius_px * scale_x, 1.0f, 64.0f);
+    int rad_y = (int)gr_clampf(blur_radius_px * scale_y, 1.0f, 64.0f);
+    size_t npix = (size_t)w * (size_t)h;
+    float *tmp = (float *)malloc(npix * sizeof(float));
+    if (!tmp) {
+        return;
     }
-    float total_blur = 0.0f;
-    for (int i = 0; i < count; i++) {
-        const uint8_t *op = sb + 4u + (size_t)i * 16u;
-        uint32_t kind = gr_read_u32_le(op);
-        float p0 = gr_read_f32_le(op + 4u);
-        if (kind == 1u && gr_is_finite(p0) && p0 > 0.0f) {
-            total_blur += gr_clampf(p0, 0.0f, 64.0f);
+    double inv_kx = 1.0 / (double)(2 * rad_x + 1);
+    double inv_ky = 1.0 / (double)(2 * rad_y + 1);
+    for (int pass = 0; pass < 3; pass++) {
+        for (int y = 0; y < h; y++) {
+            const float *row = alpha + (size_t)y * (size_t)w;
+            float *drow = tmp + (size_t)y * (size_t)w;
+            double s = (double)(rad_x + 1) * (double)row[0];
+            for (int k = 1; k <= rad_x; k++) {
+                int sx = (k < w) ? k : (w - 1);
+                s += (double)row[sx];
+            }
+            for (int x = 0; x < w; x++) {
+                drow[x] = (float)(s * inv_kx);
+                int lx = x - rad_x;
+                if (lx < 0) { lx = 0; }
+                int rx = x + rad_x + 1;
+                if (rx >= w) { rx = w - 1; }
+                s += (double)row[rx] - (double)row[lx];
+            }
+        }
+        for (int x = 0; x < w; x++) {
+            double s = (double)(rad_y + 1) * (double)tmp[x];
+            for (int k = 1; k <= rad_y; k++) {
+                int sy = (k < h) ? k : (h - 1);
+                s += (double)tmp[(size_t)sy * (size_t)w + (size_t)x];
+            }
+            for (int y = 0; y < h; y++) {
+                alpha[(size_t)y * (size_t)w + (size_t)x] = (float)(s * inv_ky);
+                int ly = y - rad_y;
+                if (ly < 0) { ly = 0; }
+                int ry = y + rad_y + 1;
+                if (ry >= h) { ry = h - 1; }
+                s += (double)tmp[(size_t)ry * (size_t)w + (size_t)x]
+                   - (double)tmp[(size_t)ly * (size_t)w + (size_t)x];
+            }
         }
     }
-    return gr_clampf(total_blur, 0.0f, 64.0f);
+    free(tmp);
+}
+
+static void gr_soft_apply_drop_shadow(
+    GrSoftBuf *buf,
+    float      dx,
+    float      dy,
+    float      blur_px,
+    uint32_t   rgba
+) {
+    float sr, sg, sb, sa;
+    unpack_rgba(rgba, &sr, &sg, &sb, &sa);
+    if (sa <= 0.001f || buf->w <= 0 || buf->h <= 0) {
+        return;
+    }
+    int w = buf->w;
+    int h = buf->h;
+    float off_x = gr_clampf(dx, -128.0f, 128.0f) * buf->scale_x;
+    float off_y = gr_clampf(dy, -128.0f, 128.0f) * buf->scale_y;
+    if (!gr_is_finite(off_x) || !gr_is_finite(off_y)
+        || gr_fabsf(off_x) > (float)w + 2.0f || gr_fabsf(off_y) > (float)h + 2.0f)
+    {
+        return;
+    }
+    size_t npix = (size_t)w * (size_t)h;
+    float *sh_a = (float *)calloc(npix, sizeof(float));
+    if (!sh_a) {
+        return;
+    }
+    for (int py = 0; py < h; py++) {
+        float sy = (float)py - off_y;
+        int y0 = (int)gr_floorf(sy);
+        float ty = sy - (float)y0;
+        int y1 = y0 + 1;
+        for (int px = 0; px < w; px++) {
+            float sx = (float)px - off_x;
+            int x0 = (int)gr_floorf(sx);
+            float tx = sx - (float)x0;
+            int x1 = x0 + 1;
+            float a00 = (x0 >= 0 && x0 < w && y0 >= 0 && y0 < h) ? buf->rgba[((size_t)y0 * (size_t)w + (size_t)x0) * 4u + 3u] : 0.0f;
+            float a10 = (x1 >= 0 && x1 < w && y0 >= 0 && y0 < h) ? buf->rgba[((size_t)y0 * (size_t)w + (size_t)x1) * 4u + 3u] : 0.0f;
+            float a01 = (x0 >= 0 && x0 < w && y1 >= 0 && y1 < h) ? buf->rgba[((size_t)y1 * (size_t)w + (size_t)x0) * 4u + 3u] : 0.0f;
+            float a11 = (x1 >= 0 && x1 < w && y1 >= 0 && y1 < h) ? buf->rgba[((size_t)y1 * (size_t)w + (size_t)x1) * 4u + 3u] : 0.0f;
+            float top = a00 + (a10 - a00) * tx;
+            float bot = a01 + (a11 - a01) * tx;
+            sh_a[(size_t)py * (size_t)w + (size_t)px] = gr_clampf(top + (bot - top) * ty, 0.0f, 1.0f);
+        }
+    }
+    if (blur_px > 0.5f) {
+        gr_soft_apply_box_blur_alpha(sh_a, w, h, buf->scale_x, buf->scale_y, gr_clampf(blur_px, 0.0f, 64.0f));
+    }
+    // Composite source OVER blurred offset shadow (premultiplied RGBA).
+    for (size_t i = 0; i < npix; i++) {
+        float a_sh = gr_clampf(sh_a[i], 0.0f, 1.0f) * sa;
+        if (a_sh <= 1e-5f) {
+            continue;
+        }
+        float *p = buf->rgba + i * 4u;
+        float inv_src_a = 1.0f - gr_clampf(p[3], 0.0f, 1.0f);
+        p[0] += sr * a_sh * inv_src_a;
+        p[1] += sg * a_sh * inv_src_a;
+        p[2] += sb * a_sh * inv_src_a;
+        p[3] += a_sh * inv_src_a;
+    }
+    free(sh_a);
+}
+
+static void gr_filter_chain_pad(
+    const uint8_t *sb,
+    size_t         sb_len,
+    float         *pad_l,
+    float         *pad_t,
+    float         *pad_r,
+    float         *pad_b
+) {
+    *pad_l = *pad_t = *pad_r = *pad_b = 0.0f;
+    if (!sb || sb_len < 4u) {
+        return;
+    }
+    int count = (int)sb[0];
+    if (count <= 0 || count > 8) {
+        return;
+    }
+    size_t pos = 4u;
+    float pl = 0.0f, pt = 0.0f, pr = 0.0f, pb = 0.0f;
+    for (int i = 0; i < count; i++) {
+        if (sb_len - pos < 16u) {
+            break;
+        }
+        const uint8_t *op = sb + pos;
+        uint32_t kind = gr_read_u32_le(op);
+        size_t stride = (kind == GR_FILTER_OP_DROP_SHADOW) ? 20u : 16u;
+        if (sb_len - pos < stride) {
+            break;
+        }
+        pos += stride;
+        float p0 = gr_read_f32_le(op + 4u);
+        if (kind == GR_FILTER_OP_BLUR && gr_is_finite(p0) && p0 > 0.5f) {
+            float bp = gr_minf(gr_clampf(p0, 0.0f, 64.0f) * 1.5f + 2.0f, 64.0f);
+            pl += bp; pt += bp; pr += bp; pb += bp;
+        } else if (kind == GR_FILTER_OP_DROP_SHADOW) {
+            float p1 = gr_read_f32_le(op + 8u);
+            float p2 = gr_read_f32_le(op + 12u);
+            if (gr_is_finite(p0) && gr_is_finite(p1) && gr_is_finite(p2) && p2 >= 0.0f) {
+                float dx = gr_clampf(p0, -128.0f, 128.0f);
+                float dy = gr_clampf(p1, -128.0f, 128.0f);
+                float bp = (p2 > 0.5f) ? gr_minf(gr_clampf(p2, 0.0f, 64.0f) * 1.5f + 2.0f, 64.0f) : 2.0f;
+                pl += gr_maxf(0.0f, -dx) + bp;
+                pr += gr_maxf(0.0f,  dx) + bp;
+                pt += gr_maxf(0.0f, -dy) + bp;
+                pb += gr_maxf(0.0f,  dy) + bp;
+            }
+        }
+    }
+    *pad_l = gr_clampf(pl, 0.0f, 192.0f);
+    *pad_t = gr_clampf(pt, 0.0f, 192.0f);
+    *pad_r = gr_clampf(pr, 0.0f, 192.0f);
+    *pad_b = gr_clampf(pb, 0.0f, 192.0f);
 }
 
 static void gr_soft_apply_filter_chain(
@@ -2478,19 +2945,28 @@ static void gr_soft_apply_filter_chain(
         return;
     }
     int count = (int)sb[0];
-    if (count <= 0 || count > 8 || sb_len - 4u < (size_t)count * 16u) {
+    if (count <= 0 || count > 8) {
         return;
     }
+    size_t pos = 4u;
     for (int i = 0; i < count; i++) {
-        const uint8_t *op = sb + 4u + (size_t)i * 16u;
+        if (sb_len - pos < 16u) {
+            break;
+        }
+        const uint8_t *op = sb + pos;
         uint32_t kind = gr_read_u32_le(op);
+        size_t stride = (kind == GR_FILTER_OP_DROP_SHADOW) ? 20u : 16u;
+        if (sb_len - pos < stride) {
+            break;
+        }
+        pos += stride;
         float p0 = gr_read_f32_le(op + 4u);
         if (!gr_is_finite(p0)) {
             continue;
         }
-        if (kind == 1u) {
+        if (kind == GR_FILTER_OP_BLUR) {
             gr_soft_apply_box_blur(buf, gr_clampf(p0, 0.0f, 64.0f));
-        } else if (kind == 2u) {
+        } else if (kind == GR_FILTER_OP_GRAYSCALE) {
             // Grayscale(t)
             float t = gr_clampf(p0, 0.0f, 1.0f);
             float u = 1.0f - t;
@@ -2501,7 +2977,7 @@ static void gr_soft_apply_filter_chain(
                 0.0f,            0.0f,            0.0f,            1.0f, 0.0f
             };
             gr_soft_apply_color_matrix(buf, m);
-        } else if (kind == 3u) {
+        } else if (kind == GR_FILTER_OP_BRIGHTNESS) {
             // Brightness(s)
             float s = gr_clampf(p0, 0.0f, 8.0f);
             float m[20] = {
@@ -2511,7 +2987,7 @@ static void gr_soft_apply_filter_chain(
                 0.0f, 0.0f, 0.0f, 1.0f, 0.0f
             };
             gr_soft_apply_color_matrix(buf, m);
-        } else if (kind == 4u) {
+        } else if (kind == GR_FILTER_OP_CONTRAST) {
             // Contrast(s)
             float s = gr_clampf(p0, 0.0f, 8.0f);
             float off = 0.5f * (1.0f - s);
@@ -2522,7 +2998,7 @@ static void gr_soft_apply_filter_chain(
                 0.0f, 0.0f, 0.0f, 1.0f, 0.0f
             };
             gr_soft_apply_color_matrix(buf, m);
-        } else if (kind == 5u) {
+        } else if (kind == GR_FILTER_OP_INVERT) {
             // Invert(t)
             float t = gr_clampf(p0, 0.0f, 1.0f);
             float s = 1.0f - 2.0f * t;
@@ -2533,7 +3009,7 @@ static void gr_soft_apply_filter_chain(
                 0.0f, 0.0f, 0.0f, 1.0f, 0.0f
             };
             gr_soft_apply_color_matrix(buf, m);
-        } else if (kind == 6u) {
+        } else if (kind == GR_FILTER_OP_SEPIA) {
             // Sepia(t)
             float t = gr_clampf(p0, 0.0f, 1.0f);
             float u = 1.0f - t;
@@ -2544,7 +3020,7 @@ static void gr_soft_apply_filter_chain(
                 0.0f,           0.0f,           0.0f,           1.0f, 0.0f
             };
             gr_soft_apply_color_matrix(buf, m);
-        } else if (kind == 7u) {
+        } else if (kind == GR_FILTER_OP_SATURATE) {
             // Saturate(s)
             float s = gr_clampf(p0, 0.0f, 8.0f);
             float u = 1.0f - s;
@@ -2555,7 +3031,7 @@ static void gr_soft_apply_filter_chain(
                 0.0f,            0.0f,            0.0f,            1.0f, 0.0f
             };
             gr_soft_apply_color_matrix(buf, m);
-        } else if (kind == 8u) {
+        } else if (kind == GR_FILTER_OP_HUE_ROTATE) {
             // HueRotate(deg) per W3C Filter Effects Level 1 feColorMatrix.
             float s = 0.0f, c = 1.0f;
             gr_sin_cos_deg(p0, &s, &c);
@@ -2566,7 +3042,7 @@ static void gr_soft_apply_filter_chain(
                 0.0f,                             0.0f,                             0.0f,                             1.0f, 0.0f
             };
             gr_soft_apply_color_matrix(buf, m);
-        } else if (kind == 9u) {
+        } else if (kind == GR_FILTER_OP_OPACITY) {
             // Opacity(t)
             float t = gr_clampf(p0, 0.0f, 1.0f);
             size_t npix = (size_t)buf->w * (size_t)buf->h;
@@ -2576,6 +3052,13 @@ static void gr_soft_apply_filter_chain(
                 p[1] *= t;
                 p[2] *= t;
                 p[3] *= t;
+            }
+        } else if (kind == GR_FILTER_OP_DROP_SHADOW) {
+            float p1 = gr_read_f32_le(op + 8u);
+            float p2 = gr_read_f32_le(op + 12u);
+            uint32_t rgba = gr_read_u32_le(op + 16u);
+            if (gr_is_finite(p1) && gr_is_finite(p2) && p2 >= 0.0f) {
+                gr_soft_apply_drop_shadow(buf, p0, p1, p2, rgba);
             }
         }
     }
@@ -2982,12 +3465,19 @@ static int execute_backdrop_layer(
     }
     float ax0, ay0, ax1, ay1;
     gr_mat_transform_aabb(xform, lc->x, lc->y, lc->w, lc->h, &ax0, &ay0, &ax1, &ay1);
-    float lw = ax1 - ax0;
-    float lh = ay1 - ay0;
-    if (!gr_is_finite(ax0) || !gr_is_finite(ay0) || !gr_is_finite(lw) || !gr_is_finite(lh)
-        || lw <= 0.0f || lh <= 0.0f)
+    float vx0 = ax0, vy0 = ay0, vx1 = ax1, vy1 = ay1;
+    if (slot->last_canvas_w > 0.0f && slot->last_canvas_h > 0.0f) {
+        vx0 = gr_maxf(vx0, 0.0f);
+        vy0 = gr_maxf(vy0, 0.0f);
+        vx1 = gr_minf(vx1, slot->last_canvas_w);
+        vy1 = gr_minf(vy1, slot->last_canvas_h);
+    }
+    float vw = vx1 - vx0;
+    float vh = vy1 - vy0;
+    if (!gr_is_finite(vx0) || !gr_is_finite(vy0) || !gr_is_finite(vw) || !gr_is_finite(vh)
+        || vw <= 0.0f || vh <= 0.0f)
     {
-        return 0;
+        return (ax1 > ax0 && ay1 > ay0) ? 1 : 0;
     }
 
     const uint8_t *sb = NULL;
@@ -2999,60 +3489,52 @@ static int execute_backdrop_layer(
         fc_len = sb_len - r_off;
     }
     float direct_blur = (lc->p1 > 0.5f) ? gr_minf(lc->p1, 64.0f) : 0.0f;
-    float chain_blur = gr_filter_chain_max_blur(fc_ptr, fc_len);
-    float total_blur = gr_minf(direct_blur + chain_blur, 64.0f);
-    float blur_pad = (total_blur > 0.5f) ? gr_minf(total_blur * 1.5f + 2.0f, 64.0f) : 0.0f;
 
     uint64_t key = gr_hash_cmd_range(slot, 0u, push_idx, xform, clips, clip_depth);
     key = gr_fnv1a_u32(key, slot->clear_rgba);
+    key = gr_fnv1a_i32(key, gr_q_halfpx(vx0));
+    key = gr_fnv1a_i32(key, gr_q_halfpx(vy0));
+    key = gr_fnv1a_i32(key, gr_q_halfpx(vw));
+    key = gr_fnv1a_i32(key, gr_q_halfpx(vh));
     key = gr_fnv1a_bytes(key, lc, sizeof(*lc));
     if (sb && sb_len > 0u) {
         key = gr_fnv1a_bytes(key, sb, sb_len);
     }
-    key = gr_fnv1a_i32(key, 0x424B4450);
+    key = gr_fnv1a_i32(key, 0x424B4451);
 
     GrRid tex = gr_layer_cache_find(key);
     if (!rid_valid(tex)) {
-        float pw = lw + 2.0f * blur_pad;
-        float ph = lh + 2.0f * blur_pad;
-        if (!gr_is_finite(pw) || !gr_is_finite(ph) || pw <= 0.0f || ph <= 0.0f) {
-            return 0;
-        }
-        int out_w = 2, out_h = 2;
+        int crop_w = 2, crop_h = 2;
         float sc = 1.0f;
-        gr_calc_bounded_dims(pw, ph, GR_LAYER_MAX_DIM, GR_LAYER_MAX_PIXELS, 2, &out_w, &out_h, &sc);
-        float scale_x = (float)out_w / pw;
-        float scale_y = (float)out_h / ph;
+        gr_calc_bounded_dims(vw, vh, GR_LAYER_MAX_DIM, GR_LAYER_MAX_PIXELS, 2, &crop_w, &crop_h, &sc);
+        float scale_x = (float)crop_w / vw;
+        float scale_y = (float)crop_h / vh;
         if (!gr_is_finite(scale_x) || !gr_is_finite(scale_y) || scale_x <= 0.0f || scale_y <= 0.0f) {
             return 0;
         }
-        int pad_px_x = (int)(blur_pad * scale_x + 0.5f);
-        int pad_px_y = (int)(blur_pad * scale_y + 0.5f);
-        int crop_w = out_w - 2 * pad_px_x;
-        int crop_h = out_h - 2 * pad_px_y;
-        if (crop_w < 2) { pad_px_x = 0; crop_w = out_w; }
-        if (crop_h < 2) { pad_px_y = 0; crop_h = out_h; }
         (void)sc;
 
-        size_t pad_npix = (size_t)out_w * (size_t)out_h;
-        float *fbuf = (float *)malloc(pad_npix * 4u * sizeof(float));
+        size_t crop_npix = (size_t)crop_w * (size_t)crop_h;
+        float *fbuf = (float *)malloc(crop_npix * 4u * sizeof(float));
         if (!fbuf) {
             return 0;
         }
         float cr, cg, cb, ca;
         unpack_rgba(slot->clear_rgba, &cr, &cg, &cb, &ca);
         float pcr = cr * ca, pcg = cg * ca, pcb = cb * ca;
-        for (size_t pi = 0; pi < pad_npix; pi++) {
+        for (size_t pi = 0; pi < crop_npix; pi++) {
             float *p = fbuf + pi * 4u;
             p[0] = pcr; p[1] = pcg; p[2] = pcb; p[3] = ca;
         }
 
+        // Rasterize strictly inside the backdrop crop rectangle so edge-clamped
+        // box blur never pulls external dark/clear pixels inward (zero edge halo).
         GrSoftBuf sbuf;
         sbuf.rgba = fbuf;
-        sbuf.w = out_w;
-        sbuf.h = out_h;
-        sbuf.origin_x = ax0 - (float)pad_px_x / scale_x;
-        sbuf.origin_y = ay0 - (float)pad_px_y / scale_y;
+        sbuf.w = crop_w;
+        sbuf.h = crop_h;
+        sbuf.origin_x = vx0;
+        sbuf.origin_y = vy0;
         sbuf.scale_x = scale_x;
         sbuf.scale_y = scale_y;
 
@@ -3068,12 +3550,6 @@ static int execute_backdrop_layer(
             gr_soft_apply_filter_chain(&sbuf, fc_ptr, fc_len);
         }
 
-        size_t crop_npix = (size_t)crop_w * (size_t)crop_h;
-        float *cbuf = (float *)calloc(crop_npix * 4u, sizeof(float));
-        if (!cbuf) {
-            free(fbuf);
-            return 0;
-        }
         float tr, tg, tb, ta;
         unpack_rgba(lc->rgba, &tr, &tg, &tb, &ta);
         float inv_ta = 1.0f - ta;
@@ -3083,44 +3559,37 @@ static int execute_backdrop_layer(
         float px_scale = gr_minf(scale_x, scale_y);
 
         for (int cy = 0; cy < crop_h; cy++) {
-            int sy = cy + pad_px_y;
-            float wy = sbuf.origin_y + ((float)sy + 0.5f) * inv_sy;
+            float wy = sbuf.origin_y + ((float)cy + 0.5f) * inv_sy;
             for (int cx = 0; cx < crop_w; cx++) {
-                int sx = cx + pad_px_x;
-                float wx = sbuf.origin_x + ((float)sx + 0.5f) * inv_sx;
+                float wx = sbuf.origin_x + ((float)cx + 0.5f) * inv_sx;
+                float *dp = fbuf + ((size_t)cy * (size_t)crop_w + (size_t)cx) * 4u;
                 float ccov = gr_soft_clip_cov(wx, wy, clips, clip_depth);
-                if (ccov <= 0.0f) { continue; }
+                if (ccov <= 0.0f) {
+                    dp[0] = dp[1] = dp[2] = dp[3] = 0.0f;
+                    continue;
+                }
                 float lx, ly;
                 gr_mat_apply(inv_m, wx, wy, &lx, &ly);
                 float d = gr_sd_round_box8_local(lx - lc->x, ly - lc->y, lc->w, lc->h, radii);
                 float mcov = gr_clampf(0.5f - d * px_scale, 0.0f, 1.0f) * ccov;
-                if (mcov <= 0.0f) { continue; }
-                const float *sp = fbuf + ((size_t)sy * (size_t)out_w + (size_t)sx) * 4u;
-                float *dp = cbuf + ((size_t)cy * (size_t)crop_w + (size_t)cx) * 4u;
-                dp[0] = (ptr + sp[0] * inv_ta) * mcov;
-                dp[1] = (ptg + sp[1] * inv_ta) * mcov;
-                dp[2] = (ptb + sp[2] * inv_ta) * mcov;
-                dp[3] = (ta  + sp[3] * inv_ta) * mcov;
+                if (mcov <= 0.0f) {
+                    dp[0] = dp[1] = dp[2] = dp[3] = 0.0f;
+                    continue;
+                }
+                dp[0] = (ptr + dp[0] * inv_ta) * mcov;
+                dp[1] = (ptg + dp[1] * inv_ta) * mcov;
+                dp[2] = (ptb + dp[2] * inv_ta) * mcov;
+                dp[3] = (ta  + dp[3] * inv_ta) * mcov;
             }
         }
+        tex = gr_soft_upload_cached(&sbuf, key);
         free(fbuf);
-
-        GrSoftBuf out_sb;
-        out_sb.rgba = cbuf;
-        out_sb.w = crop_w;
-        out_sb.h = crop_h;
-        out_sb.origin_x = ax0;
-        out_sb.origin_y = ay0;
-        out_sb.scale_x = scale_x;
-        out_sb.scale_y = scale_y;
-        tex = gr_soft_upload_cached(&out_sb, key);
-        free(cbuf);
     }
 
     if (!rid_valid(tex)) {
         return 0;
     }
-    g_gfx.api.Rdraw_image(painter, tex, ax0, ay0, lw, lh, 1.0f, 1.0f, 1.0f, opacity);
+    g_gfx.api.Rdraw_image(painter, tex, vx0, vy0, vw, vh, 1.0f, 1.0f, 1.0f, opacity);
     return 1;
 }
 
@@ -3176,24 +3645,22 @@ static size_t execute_layer_block(
         return (pop_idx < slot->cmd_count) ? pop_idx : slot->cmd_count;
     }
 
-    float blur_pad = 0.0f;
+    float pad_l = 0.0f, pad_t = 0.0f, pad_r = 0.0f, pad_b = 0.0f;
     if (lmode == GR_LAYER_MODE_BLUR && lc->p1 > 0.5f) {
-        blur_pad = gr_minf(lc->p1 * 1.5f + 2.0f, 64.0f);
+        float bp = gr_minf(lc->p1 * 1.5f + 2.0f, 64.0f);
+        pad_l = pad_t = pad_r = pad_b = bp;
     } else if (lmode == GR_LAYER_MODE_FILTER_CHAIN) {
         const uint8_t *fs = NULL;
         size_t flen = 0u;
         if (gr_sideband_slice(slot, lc, &fs, &flen) && flen > r_off) {
-            float chain_b = gr_filter_chain_max_blur(fs + r_off, flen - r_off);
-            if (chain_b > 0.5f) {
-                blur_pad = gr_minf(chain_b * 1.5f + 2.0f, 64.0f);
-            }
+            gr_filter_chain_pad(fs + r_off, flen - r_off, &pad_l, &pad_t, &pad_r, &pad_b);
         }
     }
     float ax0, ay0, ax1, ay1;
     gr_mat_transform_aabb(
         xform,
-        lc->x - blur_pad, lc->y - blur_pad,
-        lc->w + 2.0f * blur_pad, lc->h + 2.0f * blur_pad,
+        lc->x - pad_l, lc->y - pad_t,
+        lc->w + pad_l + pad_r, lc->h + pad_t + pad_b,
         &ax0, &ay0, &ax1, &ay1
     );
     float lw = ax1 - ax0;
