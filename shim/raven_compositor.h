@@ -1854,6 +1854,9 @@ static int try_draw_gradient_gpu(
             return 0;
         }
         float inv_len = 1.0f / grad_len;
+        if (!g->repeating && span < inv_len) {
+            return 0;
+        }
         float inv_span = 1.0f / span;
         look.params[0] = (w * dx * inv_len) * inv_span;
         look.params[1] = (h * dy * inv_len) * inv_span;
@@ -1872,6 +1875,9 @@ static int try_draw_gradient_gpu(
         float rx_eff = g->rx * p1;
         float ry_eff = g->ry * p1;
         if (!gr_is_finite(rx_eff) || !gr_is_finite(ry_eff) || rx_eff <= 1e-5f || ry_eff <= 1e-5f) {
+            return 0;
+        }
+        if (!g->repeating && (w * rx_eff < 1.0f || h * ry_eff < 1.0f)) {
             return 0;
         }
         look.params[0] = g->cx;
@@ -1966,48 +1972,193 @@ static int gr_decode_gradient(
         if (!gr_is_finite(pos)) {
             return 0;
         }
+        if (i > 0 && pos < out->stop_pos[i - 1]) {
+            pos = out->stop_pos[i - 1];
+        }
         out->stop_pos[i] = pos;
         out->stop_rgba[i] = col;
     }
     return 1;
 }
 
-static void gr_eval_gradient_pixel(
+static void gr_accum_grad_span(
     const GrGradientSpec *g,
-    float                 lx,
-    float                 ly,
-    float                 w,
-    float                 h,
-    float                 dx,
-    float                 dy,
-    float                 inv_len,
-    float                 dither,
-    uint8_t               out[4]
+    float                 a,
+    float                 b,
+    float                 acc[4]
 ) {
-    float t = 0.0f;
-    if (g->is_radial) {
-        float u = (w > 0.0f) ? (lx / w) : 0.5f;
-        float v = (h > 0.0f) ? (ly / h) : 0.5f;
-        float du = (u - g->cx) / g->rx;
-        float dv = (v - g->cy) / g->ry;
-        t = gr_sqrtf(du * du + dv * dv);
-    } else {
-        float px = lx - w * 0.5f;
-        float py = ly - h * 0.5f;
-        t = (px * dx + py * dy) * inv_len + 0.5f;
+    if (!gr_is_finite(a) || !gr_is_finite(b) || !(b > a)) {
+        return;
     }
-
     int n = g->stop_count;
     float p0 = g->stop_pos[0];
     float p_last = g->stop_pos[n - 1];
-    if (!gr_is_finite(t)) {
-        t = p0;
+
+    if (a < p0) {
+        float u1 = gr_minf(b, p0);
+        float len = u1 - a;
+        if (gr_is_finite(len) && len > 0.0f) {
+            float r, gg, bl, al;
+            unpack_rgba(g->stop_rgba[0], &r, &gg, &bl, &al);
+            acc[0] += r * al * len;
+            acc[1] += gg * al * len;
+            acc[2] += bl * al * len;
+            acc[3] += al * len;
+        }
+    }
+
+    if (b > p0 && a < p_last) {
+        for (int i = 0; i < n - 1; i++) {
+            float s0 = g->stop_pos[i];
+            float s1 = g->stop_pos[i + 1];
+            if (s1 <= a) { continue; }
+            if (s0 >= b) { break; }
+            float u0 = gr_maxf(a, s0);
+            float u1 = gr_minf(b, s1);
+            float len = u1 - u0;
+            if (!gr_is_finite(len) || !(len > 0.0f)) { continue; }
+            float span = s1 - s0;
+            float f = 1.0f;
+            if (gr_is_finite(span) && span > 1e-7f) {
+                float mid = 0.5f * (u0 + u1);
+                f = gr_clampf((mid - s0) / span, 0.0f, 1.0f);
+            }
+            float r0, g0, b0, a0, r1, g1, b1, a1;
+            unpack_rgba(g->stop_rgba[i], &r0, &g0, &b0, &a0);
+            unpack_rgba(g->stop_rgba[i + 1], &r1, &g1, &b1, &a1);
+            float pr = r0 * a0 + (r1 * a1 - r0 * a0) * f;
+            float pg = g0 * a0 + (g1 * a1 - g0 * a0) * f;
+            float pb = b0 * a0 + (b1 * a1 - b0 * a0) * f;
+            float pa = a0 + (a1 - a0) * f;
+            acc[0] += pr * len;
+            acc[1] += pg * len;
+            acc[2] += pb * len;
+            acc[3] += pa * len;
+        }
+    }
+
+    if (b > p_last) {
+        float u0 = gr_maxf(a, p_last);
+        float len = b - u0;
+        if (gr_is_finite(len) && len > 0.0f) {
+            float r, gg, bl, al;
+            unpack_rgba(g->stop_rgba[n - 1], &r, &gg, &bl, &al);
+            acc[0] += r * al * len;
+            acc[1] += gg * al * len;
+            acc[2] += bl * al * len;
+            acc[3] += al * len;
+        }
+    }
+}
+
+static void gr_eval_gradient_stops(
+    const GrGradientSpec *g,
+    float                 t_raw,
+    float                 dt_px,
+    float                *out_r,
+    float                *out_g,
+    float                *out_b,
+    float                *out_a
+) {
+    int n = g->stop_count;
+    float p0 = g->stop_pos[0];
+    float p_last = g->stop_pos[n - 1];
+    if (!gr_is_finite(t_raw)) {
+        t_raw = p0;
     }
     float period = p_last - p0;
-    if (g->repeating && gr_is_finite(period) && period > 1e-5f) {
-        float rel = (t - p0) / period;
+    int is_rep = (g->repeating && gr_is_finite(period) && period > 1e-5f) ? 1 : 0;
+
+    float t = t_raw;
+    if (is_rep) {
+        float rel = (t_raw - p0) / period;
         if (gr_is_finite(rel)) {
             t = p0 + (rel - gr_floorf(rel)) * period;
+        } else {
+            is_rep = 0;
+        }
+    }
+
+    // Analytical 1px box-filter AA when the pixel footprint [t - 0.5*dt_px, t + 0.5*dt_px]
+    // straddles a hard stop, stop boundary, or repeating wrap seam.
+    if (gr_is_finite(dt_px) && dt_px > 1e-7f) {
+        float half = 0.5f * dt_px;
+        float eps = 1e-5f * dt_px;
+        float a_raw = t_raw - half;
+        float b_raw = t_raw + half;
+        if (g->is_radial && a_raw < 0.0f) {
+            a_raw = 0.0f;
+        }
+        float len_raw = b_raw - a_raw;
+        if (gr_is_finite(len_raw) && len_raw > 1e-7f
+            && (!is_rep || gr_is_finite((a_raw - p0) / period)))
+        {
+            int need_aa = 1;
+            if (!is_rep) {
+                if (b_raw <= p0 + eps || a_raw >= p_last - eps) {
+                    need_aa = 0;
+                }
+            }
+            if (need_aa && (!is_rep || len_raw < period)) {
+                float t_lo = is_rep ? (t - (t_raw - a_raw)) : a_raw;
+                float t_hi = is_rep ? (t + (b_raw - t_raw)) : b_raw;
+                if (t_lo >= p0 - eps && t_hi <= p_last + eps) {
+                    int seg = n - 2;
+                    for (int i = 0; i < n - 1; i++) {
+                        if (t <= g->stop_pos[i + 1]) {
+                            seg = i;
+                            break;
+                        }
+                    }
+                    float s0 = g->stop_pos[seg];
+                    float s1 = g->stop_pos[seg + 1];
+                    if (t_lo >= s0 - eps && t_hi <= s1 + eps && (s1 - s0) > 1e-6f) {
+                        need_aa = 0;
+                    }
+                }
+            }
+            if (need_aa) {
+                float acc[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+                if (is_rep) {
+                    float full_f = gr_floorf(len_raw / period);
+                    float rem = len_raw - full_f * period;
+                    if (full_f > 0.0f) {
+                        float p_acc[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+                        gr_accum_grad_span(g, p0, p_last, p_acc);
+                        acc[0] += p_acc[0] * full_f;
+                        acc[1] += p_acc[1] * full_f;
+                        acc[2] += p_acc[2] * full_f;
+                        acc[3] += p_acc[3] * full_f;
+                    }
+                    if (rem > 1e-7f) {
+                        float rel_a = (a_raw - p0) / period;
+                        float u0 = gr_clampf(p0 + (rel_a - gr_floorf(rel_a)) * period, p0, p_last);
+                        float u1 = u0 + rem;
+                        if (u1 <= p_last) {
+                            gr_accum_grad_span(g, u0, u1, acc);
+                        } else {
+                            gr_accum_grad_span(g, u0, p_last, acc);
+                            gr_accum_grad_span(g, p0, gr_minf(p0 + (u1 - p_last), p_last), acc);
+                        }
+                    }
+                } else {
+                    gr_accum_grad_span(g, a_raw, b_raw, acc);
+                }
+                float inv_w = 1.0f / len_raw;
+                float ca = gr_clampf(acc[3] * inv_w, 0.0f, 1.0f);
+                float cr = 0.0f, cg = 0.0f, cb = 0.0f;
+                if (ca > 1e-5f) {
+                    float inv_a = inv_w / ca;
+                    cr = gr_clampf(acc[0] * inv_a, 0.0f, 1.0f);
+                    cg = gr_clampf(acc[1] * inv_a, 0.0f, 1.0f);
+                    cb = gr_clampf(acc[2] * inv_a, 0.0f, 1.0f);
+                }
+                *out_r = cr;
+                *out_g = cg;
+                *out_b = cb;
+                *out_a = ca;
+                return;
+            }
         }
     }
 
@@ -2032,16 +2183,70 @@ static void gr_eval_gradient_pixel(
         float span = b_pos - a_pos;
         float f = (gr_is_finite(span) && span > 1e-6f) ? gr_clampf((t - a_pos) / span, 0.0f, 1.0f) : 1.0f;
         // Premultiplied sRGB interpolation matches Chrome/CSS Images Level 4.
-        float pa0 = a0;
-        float pa1 = a1;
-        ca = pa0 + (pa1 - pa0) * f;
+        ca = a0 + (a1 - a0) * f;
         if (ca > 1e-5f) {
             float inv_a = 1.0f / ca;
-            cr = (r0 * pa0 + (r1 * pa1 - r0 * pa0) * f) * inv_a;
-            cg = (g0 * pa0 + (g1 * pa1 - g0 * pa0) * f) * inv_a;
-            cb = (b0 * pa0 + (b1 * pa1 - b0 * pa0) * f) * inv_a;
+            cr = (r0 * a0 + (r1 * a1 - r0 * a0) * f) * inv_a;
+            cg = (g0 * a0 + (g1 * a1 - g0 * a0) * f) * inv_a;
+            cb = (b0 * a0 + (b1 * a1 - b0 * a0) * f) * inv_a;
         }
     }
+    *out_r = cr;
+    *out_g = cg;
+    *out_b = cb;
+    *out_a = ca;
+}
+
+static void gr_eval_gradient_pixel(
+    const GrGradientSpec *g,
+    float                 lx,
+    float                 ly,
+    float                 w,
+    float                 h,
+    float                 dx,
+    float                 dy,
+    float                 inv_len,
+    float                 dlx_dpx,
+    float                 dly_dpx,
+    float                 dlx_dpy,
+    float                 dly_dpy,
+    float                 dt_px_lin,
+    float                 dither,
+    uint8_t               out[4]
+) {
+    float t = 0.0f;
+    float dt_px = dt_px_lin;
+    if (g->is_radial) {
+        float u = (w > 0.0f) ? (lx / w) : 0.5f;
+        float v = (h > 0.0f) ? (ly / h) : 0.5f;
+        float du = (u - g->cx) / g->rx;
+        float dv = (v - g->cy) / g->ry;
+        t = gr_sqrtf(du * du + dv * dv);
+        float rx_px = w * g->rx;
+        float ry_px = h * g->ry;
+        if (rx_px > 1e-5f && ry_px > 1e-5f) {
+            if (t > 1e-6f) {
+                float gt_x = du / (t * rx_px);
+                float gt_y = dv / (t * ry_px);
+                float dtx = gt_x * dlx_dpx + gt_y * dly_dpx;
+                float dty = gt_x * dlx_dpy + gt_y * dly_dpy;
+                dt_px = gr_sqrtf(dtx * dtx + dty * dty);
+            } else {
+                float sx_t = gr_sqrtf(dlx_dpx * dlx_dpx + dlx_dpy * dlx_dpy) / rx_px;
+                float sy_t = gr_sqrtf(dly_dpx * dly_dpx + dly_dpy * dly_dpy) / ry_px;
+                dt_px = gr_maxf(sx_t, sy_t);
+            }
+        } else {
+            dt_px = 0.0f;
+        }
+    } else {
+        float px = lx - w * 0.5f;
+        float py = ly - h * 0.5f;
+        t = (px * dx + py * dy) * inv_len + 0.5f;
+    }
+
+    float cr = 0.0f, cg = 0.0f, cb = 0.0f, ca = 0.0f;
+    gr_eval_gradient_stops(g, t, dt_px, &cr, &cg, &cb, &ca);
     ca *= g->opacity;
     out[0] = (uint8_t)gr_clampf(cr * 255.0f + dither + 0.5f, 0.0f, 255.0f);
     out[1] = (uint8_t)gr_clampf(cg * 255.0f + dither + 0.5f, 0.0f, 255.0f);
@@ -2158,6 +2363,11 @@ static GrRid resolve_gradient_tex(
     float inv_len = (grad_len > 1e-5f) ? (1.0f / grad_len) : 0.0f;
     float inv_ow = 1.0f / (float)out_w;
     float inv_oh = 1.0f / (float)out_h;
+    float step_x = w * inv_ow;
+    float step_y = h * inv_oh;
+    float dtx_lin = dx * step_x * inv_len;
+    float dty_lin = dy * step_y * inv_len;
+    float dt_px_lin = gr_sqrtf(dtx_lin * dtx_lin + dty_lin * dty_lin);
     int has_r = (gr_radii8_max(radii) > 0.25f);
 
     for (int py = 0; py < out_h; py++) {
@@ -2167,7 +2377,11 @@ static GrRid resolve_gradient_tex(
             float lx = ((float)px + 0.5f) * inv_ow * w;
             uint8_t px_rgba[4];
             float dither = gr_hash_dither(px, py);
-            gr_eval_gradient_pixel(g, lx, ly, w, h, dx, dy, inv_len, dither, px_rgba);
+            gr_eval_gradient_pixel(
+                g, lx, ly, w, h, dx, dy, inv_len,
+                step_x, 0.0f, 0.0f, step_y, dt_px_lin,
+                dither, px_rgba
+            );
 
             float cov = 1.0f;
             if (has_r) {
@@ -2456,6 +2670,13 @@ static void gr_soft_raster_cmd(
         float dy = -c_ang;
         float grad_len = gr_fabsf(c->w * dx) + gr_fabsf(c->h * dy);
         float inv_len = (grad_len > 1e-5f) ? (1.0f / grad_len) : 0.0f;
+        float dlx_dpx = inv_m.a * inv_sx;
+        float dly_dpx = inv_m.b * inv_sx;
+        float dlx_dpy = inv_m.c * inv_sy;
+        float dly_dpy = inv_m.d * inv_sy;
+        float dtx_lin = (dlx_dpx * dx + dly_dpx * dy) * inv_len;
+        float dty_lin = (dlx_dpy * dx + dly_dpy * dy) * inv_len;
+        float dt_px_lin = gr_sqrtf(dtx_lin * dtx_lin + dty_lin * dty_lin);
         for (int py = py0; py < py1; py++) {
             float wy = buf->origin_y + ((float)py + 0.5f) * inv_sy;
             for (int px = px0; px < px1; px++) {
@@ -2470,7 +2691,11 @@ static void gr_soft_raster_cmd(
                 float cov = gr_clampf(0.5f - d * px_scale, 0.0f, 1.0f);
                 if (cov <= 0.0f) { continue; }
                 uint8_t px_rgba[4];
-                gr_eval_gradient_pixel(&gs, lx, ly, c->w, c->h, dx, dy, inv_len, gr_hash_dither(px, py), px_rgba);
+                gr_eval_gradient_pixel(
+                    &gs, lx, ly, c->w, c->h, dx, dy, inv_len,
+                    dlx_dpx, dly_dpx, dlx_dpy, dly_dpy, dt_px_lin,
+                    gr_hash_dither(px, py), px_rgba
+                );
                 gr_soft_blend_over(
                     buf, px, py,
                     (float)px_rgba[0] / 255.0f,

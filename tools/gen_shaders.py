@@ -788,7 +788,18 @@ def build_grad_linear() -> list[int]:
     rep = b.extract(b.t_f32, params, 3)
     u = b.fadd(b.t_f32, b.dot(uv, ab), c_off)
     f_clamp = b.fclamp(b.t_f32, u, b.f32(0.0), b.f32(1.0))
-    f_rep = b.fract(b.t_f32, u)
+    f0 = b.fract(b.t_f32, u)
+    du_px = b.length(b.fdiv(b.t_v2, ab, size))
+    du_c = b.fclamp(b.t_f32, du_px, b.f32(1e-6), b.f32(1.0))
+    h = b.fmul(b.t_f32, du_c, b.f32(0.5))
+    lo = b.fmax(b.t_f32, b.fsub(b.t_f32, h, f0), b.f32(0.0))
+    hi = b.fmax(b.t_f32, b.fsub(b.t_f32, f0, b.fsub(b.t_f32, b.f32(1.0), h)), b.f32(0.0))
+    f_rep = b.fclamp(
+        b.t_f32,
+        b.fadd(b.t_f32, f0, b.fdiv(b.t_f32, b.fsub(b.t_f32, lo, hi), du_c)),
+        b.f32(0.0),
+        b.f32(1.0),
+    )
     f = b.select(b.t_f32, b.fgt(rep, b.f32(0.5)), f_rep, f_clamp)
 
     fv4 = b.construct(b.t_v4, f, f, f, f)
@@ -850,7 +861,20 @@ def build_grad_radial() -> list[int]:
     d = b.fmul(b.t_v2, b.fsub(b.t_v2, uv, ctr), inv_r)
     u = b.length(d)
     f_clamp = b.fclamp(b.t_f32, u, b.f32(0.0), b.f32(1.0))
-    f_rep = b.fract(b.t_f32, u)
+    f0 = b.fract(b.t_f32, u)
+    grad_u = b.fdiv(b.t_v2, b.fmul(b.t_v2, d, inv_r), size)
+    du_px = b.fdiv(b.t_f32, b.length(grad_u), b.fmax(b.t_f32, u, b.f32(1e-6)))
+    du_c = b.fclamp(b.t_f32, du_px, b.f32(1e-6), b.f32(1.0))
+    h = b.fmul(b.t_f32, du_c, b.f32(0.5))
+    lo_raw = b.fmax(b.t_f32, b.fsub(b.t_f32, h, f0), b.f32(0.0))
+    lo = b.select(b.t_f32, b.fge(u, h), lo_raw, b.f32(0.0))
+    hi = b.fmax(b.t_f32, b.fsub(b.t_f32, f0, b.fsub(b.t_f32, b.f32(1.0), h)), b.f32(0.0))
+    f_rep = b.fclamp(
+        b.t_f32,
+        b.fadd(b.t_f32, f0, b.fdiv(b.t_f32, b.fsub(b.t_f32, lo, hi), du_c)),
+        b.f32(0.0),
+        b.f32(1.0),
+    )
     is_rep = b.flt(b.extract(b.t_f32, params, 2), b.f32(0.0))
     f = b.select(b.t_f32, is_rep, f_rep, f_clamp)
 
