@@ -32,7 +32,8 @@ C API (1,206 functions, 81 enums, 13 POD structs) with a safe 48-byte
   `g_gr_spv_grad_radial`, `g_gr_spv_shadow`) with pure-C11 fallbacks on
   Null/Metal, Gaussian blurred `CMD_SHADOW` with element-box
   `DL_FLAG_SHADOW_CUTOUT`, `DL_FLAG_RADII4` 4-corner and `DL_FLAG_RADII8`
-  elliptical corner radii, 32-stop linear/radial `CMD_GRADIENT`,
+  elliptical corner radii, 32-stop linear/radial `CMD_GRADIENT` with analytical
+  1px hard-stop and repeating wrap-seam antialiasing,
   `CMD_INSET_SHADOW`, 2D `CMD_PUSH_TRANSFORM` (including negative-scale UV and
   gradient flips), bounded offscreen `CMD_PUSH_LAYER` opacity/blur/color-matrix/
   `FilterOp` chains (including `FILTER_OP_DROP_SHADOW`) and edge-clamped
@@ -42,7 +43,7 @@ C API (1,206 functions, 81 enums, 13 POD structs) with a safe 48-byte
 ## Quick start
 
 ```goose
-import raven from "github.com/Lemon4ksan/goose-raven@v0.5.0";
+import raven from "github.com/Lemon4ksan/goose-raven@v0.5.1";
 
 fn main() {
     let cfg = raven::GfxConfig {
