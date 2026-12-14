@@ -149,6 +149,19 @@ enum {
     GR_LAYER_MODE_FILTER_CHAIN = 4u
 };
 
+enum {
+    GR_FILTER_OP_BLUR        = 1u,
+    GR_FILTER_OP_GRAYSCALE   = 2u,
+    GR_FILTER_OP_BRIGHTNESS  = 3u,
+    GR_FILTER_OP_CONTRAST    = 4u,
+    GR_FILTER_OP_INVERT      = 5u,
+    GR_FILTER_OP_SEPIA       = 6u,
+    GR_FILTER_OP_SATURATE    = 7u,
+    GR_FILTER_OP_HUE_ROTATE  = 8u,
+    GR_FILTER_OP_OPACITY     = 9u,
+    GR_FILTER_OP_DROP_SHADOW = 10u
+};
+
 // GfxError codes matching raven.goose.
 enum {
     GR_GFX_OK                  = 0,
@@ -603,7 +616,7 @@ static void gr_verify_raven_abi_signatures(GrRavenApi *a) {
 #define GR_MAX_CLIP_DEPTH       64
 #define GR_MAX_TRANSFORM_DEPTH  32
 #define GR_MAX_LAYER_DEPTH      16
-#define GR_MAX_GRADIENT_STOPS   8
+#define GR_MAX_GRADIENT_STOPS   32
 #define GR_MAX_CSTR_BYTES       65536
 #define GR_MAX_PATH_BYTES       4096
 #define GR_MAX_RGBA_BYTES       (64u * 1024u * 1024u)
@@ -769,6 +782,14 @@ static struct {
     int              use_vulkan_shaders;
     int              shader_image_uv_tried;
     GrRid            shader_image_uv;
+    int              shader_round_rect_tried;
+    GrRid            shader_round_rect;
+    int              shader_grad_linear_tried;
+    GrRid            shader_grad_linear;
+    int              shader_grad_radial_tried;
+    GrRid            shader_grad_radial;
+    int              shader_shadow_tried;
+    GrRid            shader_shadow;
 } g_gfx;
 
 // Monotonic library generation counter for shim/raven_raw_gen.c symbol caching.
@@ -1701,7 +1722,27 @@ static void tex_cache_shutdown(void) {
         g_gfx.api.Rshader_destroy(g_gfx.shader_image_uv);
         g_gfx.shader_image_uv = GR_R_INVALID_ID;
     }
+    if (rid_valid(g_gfx.shader_round_rect)) {
+        g_gfx.api.Rshader_destroy(g_gfx.shader_round_rect);
+        g_gfx.shader_round_rect = GR_R_INVALID_ID;
+    }
+    if (rid_valid(g_gfx.shader_grad_linear)) {
+        g_gfx.api.Rshader_destroy(g_gfx.shader_grad_linear);
+        g_gfx.shader_grad_linear = GR_R_INVALID_ID;
+    }
+    if (rid_valid(g_gfx.shader_grad_radial)) {
+        g_gfx.api.Rshader_destroy(g_gfx.shader_grad_radial);
+        g_gfx.shader_grad_radial = GR_R_INVALID_ID;
+    }
+    if (rid_valid(g_gfx.shader_shadow)) {
+        g_gfx.api.Rshader_destroy(g_gfx.shader_shadow);
+        g_gfx.shader_shadow = GR_R_INVALID_ID;
+    }
     g_gfx.shader_image_uv_tried = 0;
+    g_gfx.shader_round_rect_tried = 0;
+    g_gfx.shader_grad_linear_tried = 0;
+    g_gfx.shader_grad_radial_tried = 0;
+    g_gfx.shader_shadow_tried = 0;
     for (int i = 0; i < GR_SRC_TEX_SLOTS; i++) {
         if (g_gfx.src_tex[i].rgba) {
             free(g_gfx.src_tex[i].rgba);
@@ -1820,6 +1861,7 @@ static void on_canvas_paint(
         float r, g, b, a;
         unpack_rgba(c->rgba, &r, &g, &b, &a);
         int aa_xform = gr_mat_is_axis_aligned(cur_xform);
+        int pos_aa_xform = aa_xform && cur_xform.a > 0.0f && cur_xform.d > 0.0f;
 
         switch (c->kind) {
             case GR_CMD_RECT: {
@@ -1994,7 +2036,7 @@ static void on_canvas_paint(
                 {
                     break;
                 }
-                if (aa_xform) {
+                if (pos_aa_xform) {
                     GrRadii8 radii;
                     GrGradientSpec gs;
                     if (!gr_decode_gradient(slot, c, c->w, c->h, &radii, &gs)) {
@@ -2005,6 +2047,9 @@ static void on_canvas_paint(
                     if (!gr_mat_transform_rect_aa8(cur_xform, c->x, c->y, c->w, c->h, &radii, &nx, &ny, &nw, &nh, &nr)
                         || nw <= 0.0f || nh <= 0.0f)
                     {
+                        break;
+                    }
+                    if (try_draw_gradient_gpu(painter, nx, ny, nw, nh, &nr, &gs, clip_stack, clip_depth)) {
                         break;
                     }
                     GrRid tex = resolve_gradient_tex(nx, ny, nw, nh, &nr, &gs, clip_stack, clip_depth);
@@ -2113,6 +2158,9 @@ static void on_canvas_paint(
                     draw_rotated_cmd_cached(painter, slot, i, cur_xform, clip_stack, clip_depth);
                     break;
                 }
+                int flip_x = (cur_xform.a < 0.0f);
+                int flip_y = (cur_xform.d < 0.0f);
+                int is_flipped = flip_x || flip_y;
                 GrRadii8 zr = gr_radii8_zero();
                 float nx, ny, nw, nh;
                 GrRadii8 nr;
@@ -2121,12 +2169,22 @@ static void on_canvas_paint(
                 {
                     break;
                 }
+                float eff_uv[4] = {
+                    flip_x ? uv[2] : uv[0],
+                    flip_y ? uv[3] : uv[1],
+                    flip_x ? uv[0] : uv[2],
+                    flip_y ? uv[1] : uv[3]
+                };
                 GrRid src_tex = (GrRid)c->resource_id;
-                if ((is_subrect || rounded_clip_count > 0)
+                if ((is_subrect || is_flipped || rounded_clip_count > 0)
                     && try_draw_image_uv_gpu(
-                        painter, src_tex, nx, ny, nw, nh, uv, r, g, b, a, clip_stack, clip_depth
+                        painter, src_tex, nx, ny, nw, nh, eff_uv, r, g, b, a, clip_stack, clip_depth
                     ))
                 {
+                    break;
+                }
+                if (is_flipped) {
+                    draw_rotated_cmd_cached(painter, slot, i, cur_xform, clip_stack, clip_depth);
                     break;
                 }
                 GrRid draw_tex = src_tex;
@@ -2355,6 +2413,14 @@ int32_t goose_raven_init(
     g_gfx.pending_capture_bytes = 0;
     g_gfx.shader_image_uv = GR_R_INVALID_ID;
     g_gfx.shader_image_uv_tried = 0;
+    g_gfx.shader_round_rect = GR_R_INVALID_ID;
+    g_gfx.shader_round_rect_tried = 0;
+    g_gfx.shader_grad_linear = GR_R_INVALID_ID;
+    g_gfx.shader_grad_linear_tried = 0;
+    g_gfx.shader_grad_radial = GR_R_INVALID_ID;
+    g_gfx.shader_grad_radial_tried = 0;
+    g_gfx.shader_shadow = GR_R_INVALID_ID;
+    g_gfx.shader_shadow_tried = 0;
 #ifdef __APPLE__
     g_gfx.use_vulkan_shaders = (desc.backend == (RavenBackendArg)GR_R_BACKEND_VULKAN) ? 1 : 0;
 #else

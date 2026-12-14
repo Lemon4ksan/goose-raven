@@ -1387,6 +1387,409 @@ fn test_v040_vulkan_pixel_verification(t: lit::T&) {
     raven::texture_destroy(glyph_tex);
 }
 
+fn test_v050_builders_and_limits(t: lit::T&) {
+    var dl = raven::DisplayList { .. };
+    raven::init_display_list(dl);
+    let nan_f = binary::f32_of_bits(0x7FC00000);
+    let uni_r = raven::CornerRadii { tl: 4.0, tr: 4.0, br: 4.0, bl: 4.0 };
+
+    // 1. MAX_GRADIENT_STOPS raised from 8 to 32.
+    t.assert_eq(raven::MAX_GRADIENT_STOPS, 32, "MAX_GRADIENT_STOPS == 32");
+    var stops12: raven::GradientStop[12] = [raven::GradientStop { .. }; 12];
+    for i in 12 {
+        stops12[i] = raven::GradientStop {
+            pos:  i / 11.0,
+            rgba: if i < 4 { 0xFF0000FF } else if i < 8 { 0x00FF00FF } else { 0x0000FFFF },
+        };
+    }
+    let idx_g12 = dl.cmds.len;
+    t.assert_true(
+        raven::dl_push_gradient(
+            dl, 0.0, 0.0, 120.0, 40.0, raven::GradientKind.Linear, 90.0, uni_r, stops12[..],
+        ) == raven::GfxError.Ok,
+        "12-stop gradient accepted",
+    );
+    t.assert_eq(dl.cmds[idx_g12].text_len, 100, "12-stop gradient writes 4 + 12*8 = 100B sideband");
+
+    var stops32: raven::GradientStop[32] = [raven::GradientStop { .. }; 32];
+    for i in 32 {
+        stops32[i] = raven::GradientStop { pos: i / 31.0, rgba: 0xFFFFFFFF };
+    }
+    let idx_g32 = dl.cmds.len;
+    t.assert_true(
+        raven::dl_push_gradient(
+            dl, 0.0, 0.0, 120.0, 40.0, raven::GradientKind.Linear, 90.0, uni_r, stops32[..],
+        ) == raven::GfxError.Ok,
+        "32-stop gradient accepted",
+    );
+    t.assert_eq(dl.cmds[idx_g32].text_len, 260, "32-stop gradient writes 4 + 32*8 = 260B sideband");
+
+    var stops33: raven::GradientStop[33] = [raven::GradientStop { .. }; 33];
+    for i in 33 {
+        stops33[i] = raven::GradientStop { pos: i / 32.0, rgba: 0xFFFFFFFF };
+    }
+    t.assert_true(
+        raven::dl_push_gradient(
+            dl, 0.0, 0.0, 120.0, 40.0, raven::GradientKind.Linear, 90.0, uni_r, stops33[..],
+        ) == raven::GfxError.InvalidArg,
+        "33-stop gradient rejected",
+    );
+
+    // 2. FILTER_OP_DROP_SHADOW (kind = 10) validation and sideband layout.
+    t.assert_eq(raven::FILTER_OP_DROP_SHADOW, 10, "FILTER_OP_DROP_SHADOW == 10");
+    let ds_only: raven::FilterOp[1] = [
+        raven::FilterOp {
+            kind: raven::FILTER_OP_DROP_SHADOW,
+            p0:   6.0,
+            p1:   8.0,
+            p2:   4.0,
+            rgba: 0x00FF00FF,
+        },
+    ];
+    let idx_ds = dl.cmds.len;
+    t.assert_true(
+        raven::dl_push_layer_filter_chain(dl, 0.0, 0.0, 40.0, 40.0, ds_only[..]) == raven::GfxError.Ok,
+        "drop-shadow filter chain ok",
+    );
+    t.assert_eq(dl.cmds[idx_ds].text_len, 24, "single drop-shadow writes 4 + 20 = 24B sideband");
+    t.assert_true(raven::dl_pop_layer(dl) == raven::GfxError.Ok, "pop drop-shadow layer ok");
+
+    let mixed_ops: raven::FilterOp[3] = [
+        raven::FilterOp { kind: raven::FILTER_OP_BLUR, p0: 2.0, .. },
+        raven::FilterOp {
+            kind: raven::FILTER_OP_DROP_SHADOW,
+            p0:   4.0,
+            p1:   6.0,
+            p2:   3.0,
+            rgba: 0xFF0000FF,
+        },
+        raven::FilterOp { kind: raven::FILTER_OP_OPACITY, p0: 0.8, .. },
+    ];
+    let idx_mix = dl.cmds.len;
+    t.assert_true(
+        raven::dl_push_layer_filter_chain(dl, 0.0, 0.0, 40.0, 40.0, mixed_ops[..]) == raven::GfxError.Ok,
+        "mixed blur + drop-shadow + opacity chain ok",
+    );
+    t.assert_eq(dl.cmds[idx_mix].text_len, 56, "mixed chain writes 4 + 16 + 20 + 16 = 56B sideband");
+    t.assert_true(raven::dl_pop_layer(dl) == raven::GfxError.Ok, "pop mixed layer ok");
+
+    let neg_blur: raven::FilterOp[1] = [
+        raven::FilterOp {
+            kind: raven::FILTER_OP_DROP_SHADOW,
+            p0:   2.0,
+            p1:   2.0,
+            p2:   -1.0,
+            rgba: 0x000000FF,
+        },
+    ];
+    t.assert_true(
+        raven::dl_push_layer_filter_chain(dl, 0.0, 0.0, 40.0, 40.0, neg_blur[..])
+            == raven::GfxError.InvalidArg,
+        "negative drop-shadow blur rejected",
+    );
+    let nan_ds: raven::FilterOp[1] = [
+        raven::FilterOp {
+            kind: raven::FILTER_OP_DROP_SHADOW,
+            p0:   nan_f,
+            p1:   2.0,
+            p2:   4.0,
+            rgba: 0x000000FF,
+        },
+    ];
+    t.assert_true(
+        raven::dl_push_layer_filter_chain(dl, 0.0, 0.0, 40.0, 40.0, nan_ds[..])
+            == raven::GfxError.InvalidArg,
+        "NaN drop-shadow offset rejected",
+    );
+    let bad_kind: raven::FilterOp[1] = [raven::FilterOp { kind: 11, p0: 1.0, .. }];
+    t.assert_true(
+        raven::dl_push_layer_filter_chain(dl, 0.0, 0.0, 40.0, 40.0, bad_kind[..])
+            == raven::GfxError.InvalidArg,
+        "unknown filter op kind 11 rejected",
+    );
+}
+
+fn push_v050_test_scene(dl: raven::DisplayList&, quad_tex: u32) {
+    let full_uv = raven::UvRect { u0: 0.0, v0: 0.0, u1: 1.0, v1: 1.0 };
+
+    // 1a. rotate(180deg) (a=-1, d=-1) on CMD_IMAGE_SUBRECT at (10,10,60,60).
+    let _ = raven::dl_push_transform(
+        dl, raven::Transform2D { a: -1.0, b: 0.0, c: 0.0, d: -1.0, tx: 80.0, ty: 80.0 },
+    );
+    let _ = raven::dl_push_image_subrect(dl, quad_tex, 10.0, 10.0, 60.0, 60.0, full_uv);
+    let _ = raven::dl_pop_transform(dl);
+
+    // 1b. scale(-1, 1) (a=-1, d=1) on CMD_IMAGE_SUBRECT at (90,10,60,60).
+    let _ = raven::dl_push_transform(
+        dl, raven::Transform2D { a: -1.0, b: 0.0, c: 0.0, d: 1.0, tx: 240.0, ty: 0.0 },
+    );
+    let _ = raven::dl_push_image_subrect(dl, quad_tex, 90.0, 10.0, 60.0, 60.0, full_uv);
+    let _ = raven::dl_pop_transform(dl);
+
+    // 1c. rotate(180deg) on 90deg red->blue linear gradient at (170,10,60,60).
+    let rb_stops: raven::GradientStop[2] = [
+        raven::GradientStop { pos: 0.0, rgba: 0xFF0000FF },
+        raven::GradientStop { pos: 1.0, rgba: 0x0000FFFF },
+    ];
+    let _ = raven::dl_push_transform(
+        dl, raven::Transform2D { a: -1.0, b: 0.0, c: 0.0, d: -1.0, tx: 400.0, ty: 80.0 },
+    );
+    let _ = raven::dl_push_gradient(
+        dl, 170.0, 10.0, 60.0, 60.0, raven::GradientKind.Linear, 90.0,
+        raven::CornerRadii { .. }, rb_stops[..],
+    );
+    let _ = raven::dl_pop_transform(dl);
+
+    // 2. Edge-clamped backdrop-filter: blur(16px) over exact yellow rect (250,10,120,60) on black bg.
+    let _ = raven::dl_push_rect(dl, 250.0, 10.0, 120.0, 60.0, 0.0, 0xFFFF00FF);
+    let _ = raven::dl_push_layer_backdrop(dl, 250.0, 10.0, 120.0, 60.0, 16.0, 0xFFFFFF00);
+    let _ = raven::dl_pop_layer(dl);
+
+    // 3. 12-stop (>8) linear gradient at (10,90,240,40): red -> green -> blue.
+    var stops12: raven::GradientStop[12] = [raven::GradientStop { .. }; 12];
+    for i in 12 {
+        stops12[i] = raven::GradientStop {
+            pos:  i / 11.0,
+            rgba: if i < 4 { 0xFF0000FF } else if i < 8 { 0x00FF00FF } else { 0x0000FFFF },
+        };
+    }
+    let _ = raven::dl_push_gradient(
+        dl, 10.0, 90.0, 240.0, 40.0, raven::GradientKind.Linear, 90.0,
+        raven::CornerRadii { .. }, stops12[..],
+    );
+
+    // 4. FILTER_OP_DROP_SHADOW (dx=14, dy=12, blur=4, bright green) behind red 40x40 rect at (270,90).
+    let ds_ops: raven::FilterOp[1] = [
+        raven::FilterOp {
+            kind: raven::FILTER_OP_DROP_SHADOW,
+            p0:   14.0,
+            p1:   12.0,
+            p2:   4.0,
+            rgba: 0x00FF00FF,
+        },
+    ];
+    let _ = raven::dl_push_layer_filter_chain(dl, 270.0, 90.0, 40.0, 40.0, ds_ops[..]);
+    let _ = raven::dl_push_rect(dl, 270.0, 90.0, 40.0, 40.0, 0.0, 0xFF0000FF);
+    let _ = raven::dl_pop_layer(dl);
+
+    // 5a-5b. GPU elliptical solid fill (10,160,120,60) and elliptical outline (140,160,120,60).
+    let ell = raven::EllipticalRadii {
+        tl_x: 60.0, tl_y: 30.0, tr_x: 60.0, tr_y: 30.0,
+        br_x: 60.0, br_y: 30.0, bl_x: 60.0, bl_y: 30.0,
+    };
+    let _ = raven::dl_push_rect_radii8(dl, 10.0, 160.0, 120.0, 60.0, ell, 0xFF00FFFF);
+    let _ = raven::dl_push_rect_outline_radii8(dl, 140.0, 160.0, 120.0, 60.0, ell, 6.0, 0x00FFFFFF);
+
+    // 5c. GPU 2-stop analytical linear gradient with uniform radius=12 at (270,160,100,60).
+    let r12 = raven::CornerRadii { tl: 12.0, tr: 12.0, br: 12.0, bl: 12.0 };
+    let _ = raven::dl_push_gradient(
+        dl, 270.0, 160.0, 100.0, 60.0, raven::GradientKind.Linear, 90.0, r12, rb_stops[..],
+    );
+
+    // 5d. GPU 2-stop analytical radial gradient (white -> blue) at (10,240,80,80).
+    let wb_stops: raven::GradientStop[2] = [
+        raven::GradientStop { pos: 0.0, rgba: 0xFFFFFFFF },
+        raven::GradientStop { pos: 1.0, rgba: 0x0000FFFF },
+    ];
+    let _ = raven::dl_push_gradient(
+        dl, 10.0, 240.0, 80.0, 80.0, raven::GradientKind.Radial, 0.0,
+        raven::CornerRadii { .. }, wb_stops[..], 1.0,
+        raven::RadialGradientGeom { cx: 0.5, cy: 0.5, rx: 0.5, ry: 0.5, explicit: true },
+    );
+
+    // 5e. GPU analytical rounded outer shadow with interior self-cutout at (120,250,80,60).
+    let _ = raven::dl_push_shadow_ex(
+        dl, 120.0, 250.0, 80.0, 60.0, r12, 10.0, 0xFF0000FF, raven::ShadowCutout.Interior,
+    );
+
+    // 5f. GPU analytical rounded inset shadow on white box at (240,240,100,80).
+    let _ = raven::dl_push_rect(dl, 240.0, 240.0, 100.0, 80.0, 12.0, 0xFFFFFFFF);
+    let _ = raven::dl_push_inset_shadow(
+        dl, 240.0, 240.0, 100.0, 80.0, r12, 0.0, 10.0, 8.0, 0.0, 0x000000FF,
+    );
+}
+
+fn build_quad_test_atlas() -> u8[64] {
+    var px: u8[64] = [0; 64];
+    for y in 4 {
+        for x in 4 {
+            let off = (y * 4 + x) * 4;
+            if y < 2 && x < 2 {
+                px[off] = 255; px[off + 3] = 255;
+            } else if y < 2 && x >= 2 {
+                px[off + 1] = 255; px[off + 3] = 255;
+            } else if y >= 2 && x < 2 {
+                px[off + 2] = 255; px[off + 3] = 255;
+            } else {
+                px[off] = 255; px[off + 1] = 255; px[off + 2] = 255; px[off + 3] = 255;
+            }
+        }
+    }
+    return px;
+}
+
+fn test_v050_vulkan_and_null_verification(t: lit::T&) {
+    // Part A: Pure-C11 fallback execution on GfxBackend.Null (no Vulkan shaders).
+    let null_cfg = raven::GfxConfig {
+        backend:               raven::GfxBackend.Null,
+        headless:              true,
+        disable_render_thread: true,
+    };
+    let nerr = raven::gfx_init(null_cfg);
+    if nerr != raven::GfxError.LibraryNotFound {
+        t.assert_true(nerr == raven::GfxError.Ok, "v0.5.0 Null backend init ok");
+        let nwin, nwerr = raven::create_canvas_window("v0.5.0 Null", 384, 384);
+        t.assert_true(nwerr == raven::GfxError.Ok, "v0.5.0 Null window created");
+        let qpx = build_quad_test_atlas();
+        let ntex = raven::texture_create_rgba(qpx[..], 4, 4);
+        var ndl = raven::DisplayList { .. };
+        raven::init_display_list(ndl);
+        push_v050_test_scene(ndl, ntex);
+        t.assert_true(raven::submit_display_list(nwin, ndl) == raven::GfxError.Ok, "v0.5.0 Null submit ok");
+        t.assert_true(raven::gfx_draw_frame(), "v0.5.0 Null draw_frame ok (software fallback)");
+        raven::texture_destroy(ntex);
+        raven::gfx_shutdown();
+    }
+
+    // Part B: Live Vulkan GPU shader & pixel verification.
+    let cfg = raven::GfxConfig {
+        backend:               raven::GfxBackend.Vulkan,
+        headless:              false,
+        disable_vsync:         true,
+        disable_render_thread: true,
+        ui_scale:              1.0,
+    };
+    let ierr = raven::gfx_init(cfg);
+    if ierr != raven::GfxError.Ok {
+        lit::skip(t, "Vulkan backend unavailable; v0.5.0 GPU pixel verification skipped");
+        return;
+    }
+    defer raven::gfx_shutdown();
+    raven::error_capture_enable(true);
+
+    var win, werr = raven::create_canvas_window_ex("v0.5.0 GPU", 384, 384, raven::WIN_FLAG_HIDDEN);
+    if werr != raven::GfxError.Ok {
+        lit::skip(t, "Hidden Vulkan window unavailable; v0.5.0 pixel verification skipped");
+        return;
+    }
+    raven::set_window_clear_color(win, 0x000000FF);
+
+    let qpx = build_quad_test_atlas();
+    let quad_tex = raven::texture_create_rgba(qpx[..], 4, 4);
+    var dl = raven::DisplayList { .. };
+    raven::init_display_list(dl);
+    push_v050_test_scene(dl, quad_tex);
+
+    t.assert_true(raven::submit_display_list(win, dl) == raven::GfxError.Ok, "v0.5.0 GPU submit ok");
+    t.assert_true(raven::gfx_draw_frame(), "v0.5.0 GPU draw_frame ok");
+
+    // Verify zero Raven/Vulkan shader errors were reported during SPIR-V compilation & draw.
+    var err_code: i32     = 0;
+    var err_sev:  i32     = 0;
+    var err_buf:  u8[256] = [0; 256];
+    let _, has_err = raven::poll_error(err_code, err_sev, err_buf[..]);
+    t.assert_false(has_err, "all 5 SPIR-V GPU shaders compiled & ran with zero Raven errors");
+
+    var cap: u8[>..] = [];
+    let cw, ch, cok = raven::capture_window_rgba(win, cap);
+    if !cok || cw < 380 || ch < 340 {
+        lit::skip(t, "Vulkan capture unavailable");
+        return;
+    }
+
+    // Check 1a: rotate(180deg) flips quad atlas diagonally (TL=white, TR=blue, BL=green, BR=red).
+    let r1_tl, g1_tl, b1_tl, _ = px_at(cap[..], cw, 20, 20);
+    let r1_tr, g1_tr, b1_tr, _ = px_at(cap[..], cw, 60, 20);
+    let r1_bl, g1_bl, b1_bl, _ = px_at(cap[..], cw, 20, 60);
+    let r1_br, g1_br, b1_br, _ = px_at(cap[..], cw, 60, 60);
+    t.assert_true(r1_tl > 220 && g1_tl > 220 && b1_tl > 220, "rotate(180deg) TL is white");
+    t.assert_true(b1_tr > 220 && r1_tr < 20 && g1_tr < 20, "rotate(180deg) TR is blue");
+    t.assert_true(g1_bl > 220 && r1_bl < 20 && b1_bl < 20, "rotate(180deg) BL is green");
+    t.assert_true(r1_br > 220 && g1_br < 20 && b1_br < 20, "rotate(180deg) BR is red");
+
+    // Check 1b: scale(-1, 1) flips quad atlas horizontally (TL=green, TR=red, BL=white, BR=blue).
+    let r2_tl, g2_tl, b2_tl, _ = px_at(cap[..], cw, 100, 20);
+    let r2_tr, g2_tr, b2_tr, _ = px_at(cap[..], cw, 140, 20);
+    t.assert_true(g2_tl > 220 && r2_tl < 20 && b2_tl < 20, "scale(-1,1) TL is green");
+    t.assert_true(r2_tr > 220 && g2_tr < 20 && b2_tr < 20, "scale(-1,1) TR is red");
+
+    // Check 1c: rotate(180deg) flips 90deg red->blue linear gradient to blue->red.
+    let rg_l, _, bg_l, _ = px_at(cap[..], cw, 174, 40);
+    let rg_r, _, bg_r, _ = px_at(cap[..], cw, 226, 40);
+    t.assert_true(bg_l > 200 && rg_l < 50, "rotate(180deg) gradient left edge is blue");
+    t.assert_true(rg_r > 200 && bg_r < 50, "rotate(180deg) gradient right edge is red");
+
+    // Check 2: edge-clamped backdrop-filter: blur(16px) has ZERO dark border halo at corners/edges.
+    let bd_tl_r, bd_tl_g, bd_tl_b, _ = px_at(cap[..], cw, 252, 12);
+    let bd_tr_r, bd_tr_g, bd_tr_b, _ = px_at(cap[..], cw, 367, 12);
+    let bd_bl_r, bd_bl_g, bd_bl_b, _ = px_at(cap[..], cw, 252, 67);
+    let bd_ct_r, bd_ct_g, bd_ct_b, _ = px_at(cap[..], cw, 310, 40);
+    t.assert_true(bd_tl_r > 240 && bd_tl_g > 240 && bd_tl_b < 15, "backdrop blur(16px) TL edge has zero halo");
+    t.assert_true(bd_tr_r > 240 && bd_tr_g > 240 && bd_tr_b < 15, "backdrop blur(16px) TR edge has zero halo");
+    t.assert_true(bd_bl_r > 240 && bd_bl_g > 240 && bd_bl_b < 15, "backdrop blur(16px) BL edge has zero halo");
+    t.assert_true(bd_ct_r > 240 && bd_ct_g > 240 && bd_ct_b < 15, "backdrop blur(16px) center stays yellow");
+
+    // Check 3: 12-stop gradient renders red -> green -> blue smoothly across (10..250, 90..130).
+    let g12_lr, g12_lg, g12_lb, _ = px_at(cap[..], cw, 30, 110);
+    let g12_mr, g12_mg, g12_mb, _ = px_at(cap[..], cw, 130, 110);
+    let g12_rr, g12_rg, g12_rb, _ = px_at(cap[..], cw, 230, 110);
+    t.assert_true(g12_lr > 220 && g12_lg < 20 && g12_lb < 20, "12-stop gradient left is red");
+    t.assert_true(g12_mg > 220 && g12_mr < 20 && g12_mb < 20, "12-stop gradient middle is green");
+    t.assert_true(g12_rb > 220 && g12_rr < 20 && g12_rg < 20, "12-stop gradient right is blue");
+
+    // Check 4: FILTER_OP_DROP_SHADOW renders blurred offset green shadow behind opaque red box.
+    let ds_in_r, ds_in_g, _, _ = px_at(cap[..], cw, 290, 110);
+    let ds_sh_r, ds_sh_g, ds_sh_b, _ = px_at(cap[..], cw, 316, 134);
+    let ds_op_r, ds_op_g, _, _ = px_at(cap[..], cw, 264, 84);
+    t.assert_true(ds_in_r > 220 && ds_in_g < 20, "drop-shadow stays behind opaque red element");
+    t.assert_true(ds_sh_g > 100 && ds_sh_r < 40 && ds_sh_b < 40, "drop-shadow renders offset green shadow outside box");
+    t.assert_true(ds_op_r < 16 && ds_op_g < 16, "drop-shadow opposite corner remains clear");
+
+    // Check 5a-5b: GPU elliptical solid fill + GPU elliptical outline.
+    let ef_out, _, _, _ = px_at(cap[..], cw, 14, 164);
+    let ef_in_r, ef_in_g, ef_in_b, _ = px_at(cap[..], cw, 70, 190);
+    t.assert_true(ef_out < 16, "GPU elliptical fill excludes outer corner");
+    t.assert_true(ef_in_r > 220 && ef_in_g < 20 && ef_in_b > 220, "GPU elliptical fill renders magenta center");
+
+    let eo_out, _, _, _ = px_at(cap[..], cw, 144, 164);
+    let eo_st_r, eo_st_g, eo_st_b, _ = px_at(cap[..], cw, 200, 163);
+    let _, eo_in_g, eo_in_b, _ = px_at(cap[..], cw, 200, 190);
+    t.assert_true(eo_out < 16, "GPU elliptical outline excludes outer corner");
+    t.assert_true(eo_st_r < 20 && eo_st_g > 220 && eo_st_b > 220, "GPU elliptical outline strokes top arc");
+    t.assert_true(eo_in_g < 16 && eo_in_b < 16, "GPU elliptical outline leaves interior hollow");
+
+    // Check 5c: GPU 2-stop analytical linear gradient with rounded corners.
+    let gl_cor, _, _, _ = px_at(cap[..], cw, 271, 161);
+    let gl_lr, _, gl_lb, _ = px_at(cap[..], cw, 280, 190);
+    let gl_mr, _, gl_mb, _ = px_at(cap[..], cw, 320, 190);
+    let gl_rr, _, gl_rb, _ = px_at(cap[..], cw, 360, 190);
+    t.assert_true(gl_cor < 16, "GPU linear gradient clips rounded corner");
+    t.assert_true(gl_lr > 200 && gl_lb < 60, "GPU linear gradient left is red");
+    t.assert_true(gl_mr > 90 && gl_mb > 90, "GPU linear gradient midpoint mixes red+blue");
+    t.assert_true(gl_rb > 200 && gl_rr < 60, "GPU linear gradient right is blue");
+
+    // Check 5d: GPU 2-stop analytical radial gradient.
+    let gr_cr, gr_cg, gr_cb, _ = px_at(cap[..], cw, 50, 280);
+    let gr_er, _, gr_eb, _ = px_at(cap[..], cw, 86, 280);
+    t.assert_true(gr_cr > 210 && gr_cg > 210 && gr_cb > 210, "GPU radial gradient center is white");
+    t.assert_true(gr_eb > 200 && gr_er < 60, "GPU radial gradient outer edge is blue");
+
+    // Check 5e: GPU analytical rounded outer shadow with interior self-cutout.
+    let sh_in, _, _, _ = px_at(cap[..], cw, 160, 280);
+    let sh_gl, _, _, _ = px_at(cap[..], cw, 203, 280);
+    t.assert_true(sh_in < 16, "GPU outer shadow self-cutout keeps interior clear");
+    t.assert_true(sh_gl > 40, "GPU outer shadow renders blurred red halo outside edge");
+
+    // Check 5f: GPU analytical rounded inset shadow with vertical offset.
+    let is_cor, _, _, _ = px_at(cap[..], cw, 241, 241);
+    let is_top, _, _, _ = px_at(cap[..], cw, 290, 245);
+    let is_bot, _, _, _ = px_at(cap[..], cw, 290, 310);
+    t.assert_true(is_cor < 16, "GPU inset shadow clips rounded corner");
+    t.assert_true(is_top < 120 && is_bot > 220, "GPU inset shadow darkens top edge and leaves bottom white");
+
+    raven::texture_destroy(quad_tex);
+}
+
 fn main() {
     var runner = lit::new_runner("goose-raven Standalone Bridge Suite", lit::Verbosity.Verbose);
     lit::run_case(runner, "1. DisplayList Primitives & Clear", test_display_list_primitives);
@@ -1401,6 +1804,8 @@ fn main() {
     lit::run_case(runner, "10. v0.3.0 Vulkan Pixel Verification", test_v030_vulkan_pixel_verification);
     lit::run_case(runner, "11. v0.4.0 Elliptical & Filter Builders", test_v040_elliptical_and_filter_builders);
     lit::run_case(runner, "12. v0.4.0 Vulkan Pixel Verification", test_v040_vulkan_pixel_verification);
+    lit::run_case(runner, "13. v0.5.0 Builders & Limits (32 Stops, Drop-Shadow)", test_v050_builders_and_limits);
+    lit::run_case(runner, "14. v0.5.0 Vulkan GPU Shaders & Pixel Verification", test_v050_vulkan_and_null_verification);
     let ok = lit::finish(runner);
     assert(ok);
 }

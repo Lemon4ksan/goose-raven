@@ -54,6 +54,14 @@ gen-bindings:
 gen-bindings-check:
     python tools/gen_bindings.py --check
 
+# Regenerate precompiled SPIR-V 1.0 Vulkan fragment shaders
+gen-shaders:
+    python tools/gen_shaders.py
+
+# Verify precompiled SPIR-V 1.0 shaders are up to date
+gen-shaders-check:
+    python tools/gen_shaders.py --check
+
 # Lint Python tooling with Ruff
 lint:
     ruff check tools/
