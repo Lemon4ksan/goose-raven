@@ -27,18 +27,22 @@ C API (1,206 functions, 81 enums, 13 POD structs) with a safe 48-byte
 - Optional 2D canvas renderer (`display_list.goose`, `shell.goose`): 48-byte
   zero-padding `DisplayCmd` batches (`submit_display_list`, `submit_display_cmds`,
   and packed 48-byte slice `submit_display_list_bytes`), fail-closed `RavenLimits`,
-  rounded-clip mask caching, Gaussian blurred `CMD_SHADOW` texture caching with
-  element-box `DL_FLAG_SHADOW_CUTOUT`, `DL_FLAG_RADII4` 4-corner and `DL_FLAG_RADII8`
-  elliptical corner radii, linear/radial `CMD_GRADIENT`, `CMD_INSET_SHADOW`,
-  2D `CMD_PUSH_TRANSFORM`, bounded offscreen `CMD_PUSH_LAYER` opacity/blur/color-matrix/
-  `FilterOp` chains and cached `LAYER_MODE_BACKDROP` compositing, tinted
-  `CMD_IMAGE_SUBRECT` with Vulkan SPIR-V UV shader, `window_scale`,
+  rounded-clip mask caching, analytical Vulkan SPIR-V 1.0 fragment shaders
+  (`g_gr_spv_image_uv`, `g_gr_spv_round_rect`, `g_gr_spv_grad_linear`,
+  `g_gr_spv_grad_radial`, `g_gr_spv_shadow`) with pure-C11 fallbacks on
+  Null/Metal, Gaussian blurred `CMD_SHADOW` with element-box
+  `DL_FLAG_SHADOW_CUTOUT`, `DL_FLAG_RADII4` 4-corner and `DL_FLAG_RADII8`
+  elliptical corner radii, 32-stop linear/radial `CMD_GRADIENT`,
+  `CMD_INSET_SHADOW`, 2D `CMD_PUSH_TRANSFORM` (including negative-scale UV and
+  gradient flips), bounded offscreen `CMD_PUSH_LAYER` opacity/blur/color-matrix/
+  `FilterOp` chains (including `FILTER_OP_DROP_SHADOW`) and edge-clamped
+  `LAYER_MODE_BACKDROP` compositing, tinted `CMD_IMAGE_SUBRECT`, `window_scale`,
   framebuffer RGBA capture, and headless `GfxBackend.Null`.
 
 ## Quick start
 
 ```goose
-import raven from "github.com/Lemon4ksan/goose-raven@v0.4.0";
+import raven from "github.com/Lemon4ksan/goose-raven@v0.5.0";
 
 fn main() {
     let cfg = raven::GfxConfig {
@@ -83,6 +87,8 @@ fn main() {
   `--verify-abi` checker.
 - `tools/cparse.py` / `tools/gen_bindings.py`: Raven header parser and Goose
   binding generator (`--check` verified in CI).
+- `tools/gen_shaders.py`: reproducible SPIR-V 1.0 fragment shader generator for
+  `shim/raven_shaders_spv.h` (`just gen-shaders-check`).
 - `examples/headless_ui_demo.goose`: standalone headless XML UI + 2D canvas demo.
 - `tests/`: native `goose-lit` suites (`raven_test.goose`,
   `raven_raw_api_test.goose`).
@@ -94,6 +100,7 @@ Fetch Raven v0.3.0, verify ABI and generated bindings, and run all checks:
 ```bash
 python tools/fetch_raven.py --verify-abi
 python tools/gen_bindings.py --check
+python tools/gen_shaders.py --check
 just license-check
 just fmt-check
 just check
