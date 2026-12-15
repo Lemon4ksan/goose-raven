@@ -32,18 +32,22 @@ C API (1,206 functions, 81 enums, 13 POD structs) with a safe 48-byte
   `g_gr_spv_grad_radial`, `g_gr_spv_shadow`) with pure-C11 fallbacks on
   Null/Metal, Gaussian blurred `CMD_SHADOW` with element-box
   `DL_FLAG_SHADOW_CUTOUT`, `DL_FLAG_RADII4` 4-corner and `DL_FLAG_RADII8`
-  elliptical corner radii, 32-stop linear/radial `CMD_GRADIENT` with analytical
-  1px hard-stop and repeating wrap-seam antialiasing,
+  elliptical corner radii, 32-stop linear/radial/conic (`DL_FLAG_GRAD_CONIC`)
+  `CMD_GRADIENT` with analytical 1px hard-stop and repeating wrap-seam
+  antialiasing, geometric `CMD_PUSH_CLIP_PATH` (`inset`, `circle`, `ellipse`,
+  and `nonzero`/`evenodd` `polygon` up to 32 vertices),
   `CMD_INSET_SHADOW`, 2D `CMD_PUSH_TRANSFORM` (including negative-scale UV and
   gradient flips), bounded offscreen `CMD_PUSH_LAYER` opacity/blur/color-matrix/
-  `FilterOp` chains (including `FILTER_OP_DROP_SHADOW`) and edge-clamped
-  `LAYER_MODE_BACKDROP` compositing, tinted `CMD_IMAGE_SUBRECT`, `window_scale`,
-  framebuffer RGBA capture, and headless `GfxBackend.Null`.
+  `FilterOp` chains (including `FILTER_OP_DROP_SHADOW`), edge-clamped
+  `LAYER_MODE_BACKDROP`, 16 W3C `LAYER_MODE_BLEND` (`mix-blend-mode`) modes, and
+  2-phase `LAYER_MODE_ALPHA_MASK` (`CMD_MASK_CONTENT_SPLIT`) compositing, tinted
+  `CMD_IMAGE_SUBRECT`, `window_scale`, framebuffer RGBA capture, and headless
+  `GfxBackend.Null`.
 
 ## Quick start
 
 ```goose
-import raven from "github.com/Lemon4ksan/goose-raven@v0.5.1";
+import raven from "github.com/Lemon4ksan/goose-raven@v0.6.0";
 
 fn main() {
     let cfg = raven::GfxConfig {
