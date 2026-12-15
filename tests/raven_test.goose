@@ -2416,6 +2416,45 @@ fn test_v060_vulkan_and_null_verification(t: lit::T&) {
             p1:    99.0,
         });
         ndl.cmds.push(raven::DisplayCmd { kind: raven::CMD_POP_LAYER });
+        // Extreme out-of-range float p1 (guards against float-to-int overflow UB).
+        ndl.cmds.push(raven::DisplayCmd {
+            kind:  raven::CMD_PUSH_LAYER,
+            flags: raven::LAYER_MODE_BLEND << 8,
+            w:     40.0,
+            h:     40.0,
+            p0:    1.0,
+            p1:    1.0e30,
+        });
+        ndl.cmds.push(raven::DisplayCmd { kind: raven::CMD_RECT, w: 20.0, h: 20.0, rgba: 0xFF0000FF });
+        ndl.cmds.push(raven::DisplayCmd { kind: raven::CMD_POP_LAYER });
+        // Nested blend & alpha-mask with non-finite/zero dims and truncated radii fail closed.
+        let nan_f = binary::f32_of_bits(0x7FC00000);
+        let _ = raven::dl_push_layer(ndl, 0.0, 0.0, 60.0, 60.0, 1.0);
+        ndl.cmds.push(raven::DisplayCmd {
+            kind:     raven::CMD_PUSH_LAYER,
+            flags:    (raven::LAYER_MODE_BLEND << 8) | raven::DL_FLAG_RADII8,
+            x:        nan_f,
+            w:        0.0,
+            h:        20.0,
+            p0:       1.0,
+            p1:       1.0,
+            text_len: 4,
+        });
+        ndl.cmds.push(raven::DisplayCmd { kind: raven::CMD_RECT, w: 20.0, h: 20.0, rgba: 0x00FF00FF });
+        ndl.cmds.push(raven::DisplayCmd { kind: raven::CMD_POP_LAYER });
+        ndl.cmds.push(raven::DisplayCmd {
+            kind:     raven::CMD_PUSH_LAYER,
+            flags:    (raven::LAYER_MODE_ALPHA_MASK << 8) | raven::DL_FLAG_RADII8,
+            w:        0.0,
+            h:        20.0,
+            p0:       1.0,
+            text_len: 4,
+        });
+        ndl.cmds.push(raven::DisplayCmd { kind: raven::CMD_RECT, w: 20.0, h: 20.0, rgba: 0x0000FFFF });
+        ndl.cmds.push(raven::DisplayCmd { kind: raven::CMD_MASK_CONTENT_SPLIT });
+        ndl.cmds.push(raven::DisplayCmd { kind: raven::CMD_RECT, w: 20.0, h: 20.0, rgba: 0xFFFFFFFF });
+        ndl.cmds.push(raven::DisplayCmd { kind: raven::CMD_POP_LAYER });
+        let _ = raven::dl_pop_layer(ndl);
         ndl.cmds.push(raven::DisplayCmd {
             kind:  raven::CMD_PUSH_LAYER,
             flags: raven::LAYER_MODE_ALPHA_MASK << 8,

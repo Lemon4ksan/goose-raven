@@ -3904,7 +3904,7 @@ static void draw_rotated_cmd_cached(
 // ============================================================================
 
 static int gr_decode_blend_mode(float p1, int *out_mode) {
-    if (!gr_is_finite(p1)) {
+    if (!gr_is_finite(p1) || p1 < -0.01f || p1 > (float)GR_BLEND_LUMINOSITY + 0.01f) {
         return 0;
     }
     int bm = (int)(p1 + 0.5f);
@@ -4322,7 +4322,13 @@ static void gr_soft_raster_layer_range(
             size_t sub_end = (pop_i < end_idx) ? pop_i : end_idx;
             if (lmode == GR_LAYER_MODE_ALPHA_MASK) {
                 size_t split_i = gr_find_mask_split(slot, i, sub_end);
-                if (op > 0.001f && split_i < sub_end && split_i > i + 1u && sub_end > split_i + 1u) {
+                GrRadii8 sub_r;
+                size_t sub_off = 0u;
+                if (op > 0.001f && split_i < sub_end && split_i > i + 1u && sub_end > split_i + 1u
+                    && gr_is_finite(c->x) && gr_is_finite(c->y) && gr_is_finite(c->w) && gr_is_finite(c->h)
+                    && c->w > 0.0f && c->h > 0.0f
+                    && gr_extract_layer_radii8(slot, c, c->w, c->h, &sub_r, &sub_off))
+                {
                     size_t nfloats = (size_t)dst->w * (size_t)dst->h * 4u;
                     float *src_rgba = (float *)calloc(nfloats, sizeof(float));
                     float *msk_rgba = (float *)calloc(nfloats, sizeof(float));
@@ -4337,11 +4343,7 @@ static void gr_soft_raster_layer_range(
                         gr_soft_raster_layer_range(
                             &mbuf, slot, split_i + 1u, sub_end, cur_xform, cstack, cdepth, nesting_depth + 1
                         );
-                        GrRadii8 sub_r;
-                        size_t sub_off = 0u;
-                        if (gr_extract_layer_radii8(slot, c, c->w, c->h, &sub_r, &sub_off)) {
-                            gr_soft_apply_layer_radii_mask(&sbuf, c, &sub_r, cur_xform);
-                        }
+                        gr_soft_apply_layer_radii_mask(&sbuf, c, &sub_r, cur_xform);
                         size_t npix = (size_t)dst->w * (size_t)dst->h;
                         for (size_t pi = 0; pi < npix; pi++) {
                             float ma = gr_clampf(msk_rgba[pi * 4u + 3u], 0.0f, 1.0f) * op;
@@ -4362,7 +4364,14 @@ static void gr_soft_raster_layer_range(
                 }
             } else if (lmode == GR_LAYER_MODE_BLEND) {
                 int bm = GR_BLEND_NORMAL;
-                if (op > 0.001f && sub_end > i + 1u && gr_decode_blend_mode(c->p1, &bm)) {
+                GrRadii8 sub_r;
+                size_t sub_off = 0u;
+                if (op > 0.001f && sub_end > i + 1u
+                    && gr_is_finite(c->x) && gr_is_finite(c->y) && gr_is_finite(c->w) && gr_is_finite(c->h)
+                    && c->w > 0.0f && c->h > 0.0f
+                    && gr_decode_blend_mode(c->p1, &bm)
+                    && gr_extract_layer_radii8(slot, c, c->w, c->h, &sub_r, &sub_off))
+                {
                     size_t nfloats = (size_t)dst->w * (size_t)dst->h * 4u;
                     float *sub_rgba = (float *)calloc(nfloats, sizeof(float));
                     if (sub_rgba) {
@@ -4371,11 +4380,7 @@ static void gr_soft_raster_layer_range(
                         gr_soft_raster_layer_range(
                             &sub, slot, i + 1u, sub_end, cur_xform, cstack, cdepth, nesting_depth + 1
                         );
-                        GrRadii8 sub_r;
-                        size_t sub_off = 0u;
-                        if (gr_extract_layer_radii8(slot, c, c->w, c->h, &sub_r, &sub_off)) {
-                            gr_soft_apply_layer_radii_mask(&sub, c, &sub_r, cur_xform);
-                        }
+                        gr_soft_apply_layer_radii_mask(&sub, c, &sub_r, cur_xform);
                         gr_soft_composite_blend(dst, &sub, bm, op);
                         free(sub_rgba);
                     }
