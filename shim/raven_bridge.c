@@ -125,9 +125,11 @@ enum {
     GR_CMD_POP_TRANSFORM  = 12,
     GR_CMD_PUSH_LAYER     = 13,
     GR_CMD_POP_LAYER      = 14,
-    GR_CMD_GRADIENT       = 15,
-    GR_CMD_INSET_SHADOW   = 16,
-    GR_CMD_IMAGE_SUBRECT  = 17
+    GR_CMD_GRADIENT           = 15,
+    GR_CMD_INSET_SHADOW       = 16,
+    GR_CMD_IMAGE_SUBRECT      = 17,
+    GR_CMD_PUSH_CLIP_PATH     = 18,
+    GR_CMD_MASK_CONTENT_SPLIT = 19
 };
 
 enum {
@@ -138,6 +140,7 @@ enum {
     GR_DL_FLAG_GRAD_RADIAL_GEOM = 16u,
     GR_DL_FLAG_SHADOW_CUTOUT    = 4u,
     GR_DL_FLAG_RADII8           = 32u,
+    GR_DL_FLAG_GRAD_CONIC       = 64u,
     GR_DL_FLAG_LAYER_MODE_MASK  = 0xFF00u
 };
 
@@ -146,7 +149,38 @@ enum {
     GR_LAYER_MODE_BLUR         = 1u,
     GR_LAYER_MODE_COLOR_MATRIX = 2u,
     GR_LAYER_MODE_BACKDROP     = 3u,
-    GR_LAYER_MODE_FILTER_CHAIN = 4u
+    GR_LAYER_MODE_FILTER_CHAIN = 4u,
+    GR_LAYER_MODE_BLEND        = 5u,
+    GR_LAYER_MODE_ALPHA_MASK   = 6u
+};
+
+enum {
+    GR_CLIP_PATH_INSET        = 1u,
+    GR_CLIP_PATH_CIRCLE       = 2u,
+    GR_CLIP_PATH_ELLIPSE      = 3u,
+    GR_CLIP_PATH_POLYGON      = 4u,
+    GR_CLIP_FILL_NONZERO      = 0u,
+    GR_CLIP_FILL_EVENODD      = 1u,
+    GR_MAX_CLIP_POLYGON_VERTS = 32
+};
+
+enum {
+    GR_BLEND_NORMAL      = 0,
+    GR_BLEND_MULTIPLY    = 1,
+    GR_BLEND_SCREEN      = 2,
+    GR_BLEND_OVERLAY     = 3,
+    GR_BLEND_DARKEN      = 4,
+    GR_BLEND_LIGHTEN     = 5,
+    GR_BLEND_COLOR_DODGE = 6,
+    GR_BLEND_COLOR_BURN  = 7,
+    GR_BLEND_HARD_LIGHT  = 8,
+    GR_BLEND_SOFT_LIGHT  = 9,
+    GR_BLEND_DIFFERENCE  = 10,
+    GR_BLEND_EXCLUSION   = 11,
+    GR_BLEND_HUE         = 12,
+    GR_BLEND_SATURATION  = 13,
+    GR_BLEND_COLOR       = 14,
+    GR_BLEND_LUMINOSITY  = 15
 };
 
 enum {
@@ -706,12 +740,31 @@ typedef struct {
 } GrDeferredTex;
 
 typedef struct {
+    float a;
+    float b;
+    float c;
+    float d;
+    float tx;
+    float ty;
+} GrMat2D;
+
+typedef struct {
     float    x;
     float    y;
     float    w;
     float    h;
     GrRadii8 radii;
     int      has_radius;
+    uint32_t path_kind;
+    uint32_t fill_rule;
+    uint32_t poly_count;
+    uint32_t poly_text_start;
+    float    local_x;
+    float    local_y;
+    float    local_w;
+    float    local_h;
+    GrMat2D  inv_xform;
+    float    px_scale;
 } GrClipEntry;
 
 typedef struct {
@@ -2264,6 +2317,7 @@ static void on_canvas_paint(
                         }
                     }
                     int has_r = (gr_radii8_max(&nr) > 0.25f) ? 1 : 0;
+                    memset(&clip_stack[clip_depth], 0, sizeof(clip_stack[clip_depth]));
                     clip_stack[clip_depth].x = nx;
                     clip_stack[clip_depth].y = ny;
                     clip_stack[clip_depth].w = nw;
@@ -2280,6 +2334,17 @@ static void on_canvas_paint(
                 }
                 break;
             }
+
+            case GR_CMD_PUSH_CLIP_PATH:
+                if (clip_depth < GR_MAX_CLIP_DEPTH) {
+                    i = execute_clip_path_block(painter, slot, i, cur_xform, clip_stack, clip_depth);
+                } else {
+                    clip_overflow++;
+                }
+                break;
+
+            case GR_CMD_MASK_CONTENT_SPLIT:
+                break;
 
             case GR_CMD_POP_CLIP:
                 if (clip_overflow > 0) {
