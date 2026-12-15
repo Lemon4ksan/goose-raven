@@ -1995,6 +1995,490 @@ fn test_v051_gradient_hardstop_aa(t: lit::T&) {
     check_v051_axis_and_radial_aa(t, cap[..], cw);
 }
 
+fn test_v060_builders_and_limits(t: lit::T&) {
+    var dl = raven::DisplayList { .. };
+    raven::init_display_list(dl);
+    let nan_f = binary::f32_of_bits(0x7FC00000);
+    let inf_f = binary::f32_of_bits(0x7F800000);
+
+    // Constant ABI values.
+    t.assert_eq(raven::DL_FLAG_GRAD_CONIC, 64, "DL_FLAG_GRAD_CONIC == 64");
+    t.assert_eq(raven::CMD_PUSH_CLIP_PATH, 18, "CMD_PUSH_CLIP_PATH == 18");
+    t.assert_eq(raven::CMD_MASK_CONTENT_SPLIT, 19, "CMD_MASK_CONTENT_SPLIT == 19");
+    t.assert_eq(raven::LAYER_MODE_BLEND, 5, "LAYER_MODE_BLEND == 5");
+    t.assert_eq(raven::LAYER_MODE_ALPHA_MASK, 6, "LAYER_MODE_ALPHA_MASK == 6");
+    t.assert_eq(raven::BLEND_LUMINOSITY, 15, "BLEND_LUMINOSITY == 15");
+
+    // 1. Conic gradient builders & validation.
+    let stops2: raven::GradientStop[2] = [
+        raven::GradientStop { pos: 0.0, rgba: 0xFF0000FF },
+        raven::GradientStop { pos: 1.0, rgba: 0x0000FFFF },
+    ];
+    let no_r = raven::CornerRadii { .. };
+    let idx_c0 = dl.cmds.len;
+    t.assert_true(
+        raven::dl_push_conic_gradient(dl, 0.0, 0.0, 80.0, 80.0, 45.0, no_r, stops2[..]) == raven::GfxError.Ok,
+        "default-center conic gradient ok",
+    );
+    t.assert_true((dl.cmds[idx_c0].flags & raven::DL_FLAG_GRAD_CONIC) != 0, "conic sets DL_FLAG_GRAD_CONIC");
+    t.assert_eq(dl.cmds[idx_c0].flags & raven::DL_FLAG_GRAD_RADIAL_GEOM, 0, "default center omits radial geom");
+    t.assert_eq(dl.cmds[idx_c0].text_len, 0, "2-stop default-center conic uses 0 sideband");
+
+    let idx_c1 = dl.cmds.len;
+    let ell = raven::EllipticalRadii {
+        tl_x: 12.0, tl_y: 6.0, tr_x: 12.0, tr_y: 6.0,
+        br_x: 12.0, br_y: 6.0, bl_x: 12.0, bl_y: 6.0,
+    };
+    t.assert_true(
+        raven::dl_push_conic_gradient_radii8(
+            dl, 0.0, 0.0, 80.0, 80.0, 30.0, ell, stops2[..], 0.25, 0.75, true, 0.9,
+        ) == raven::GfxError.Ok,
+        "custom-center repeating conic radii8 ok",
+    );
+    t.assert_true(
+        (dl.cmds[idx_c1].flags & raven::DL_FLAG_GRAD_CONIC) != 0
+            && (dl.cmds[idx_c1].flags & raven::DL_FLAG_GRAD_REPEATING) != 0
+            && (dl.cmds[idx_c1].flags & raven::DL_FLAG_GRAD_RADIAL_GEOM) != 0
+            && (dl.cmds[idx_c1].flags & raven::DL_FLAG_RADII8) != 0,
+        "conic radii8 sets conic+repeating+geom+radii8 flags",
+    );
+    t.assert_eq(dl.cmds[idx_c1].text_len, 48, "32B radii8 + 16B center geom = 48B");
+    t.assert_true(
+        raven::dl_push_conic_gradient(dl, 0.0, 0.0, 80.0, 80.0, 0.0, no_r, stops2[..], nan_f, 0.5)
+            == raven::GfxError.InvalidArg,
+        "NaN conic cx rejected",
+    );
+
+    // 2. Geometric clip-path builders, sideband sizes, and bounds.
+    let idx_in = dl.cmds.len;
+    t.assert_true(
+        raven::dl_push_clip_path_inset(dl, 10.0, 10.0, 60.0, 40.0, ell) == raven::GfxError.Ok,
+        "clip-path inset ok",
+    );
+    t.assert_eq(dl.cmds[idx_in].kind, raven::CMD_PUSH_CLIP_PATH, "inset emits CMD_PUSH_CLIP_PATH");
+    t.assert_eq(dl.cmds[idx_in].text_len, 56, "inset sideband is 8 + 48 = 56B");
+    let idx_ci = dl.cmds.len;
+    t.assert_true(raven::dl_push_clip_path_circle(dl, 40.0, 40.0, 20.0) == raven::GfxError.Ok, "clip-path circle ok");
+    t.assert_eq(dl.cmds[idx_ci].text_len, 20, "circle sideband is 8 + 12 = 20B");
+    let idx_el = dl.cmds.len;
+    t.assert_true(
+        raven::dl_push_clip_path_ellipse(dl, 40.0, 40.0, 30.0, 15.0) == raven::GfxError.Ok,
+        "clip-path ellipse ok",
+    );
+    t.assert_eq(dl.cmds[idx_el].text_len, 24, "ellipse sideband is 8 + 16 = 24B");
+    let tri: raven::Point2D[3] = [
+        raven::Point2D { x: 20.0, y: 10.0 },
+        raven::Point2D { x: 40.0, y: 50.0 },
+        raven::Point2D { x: 0.0, y: 50.0 },
+    ];
+    let idx_pg = dl.cmds.len;
+    t.assert_true(
+        raven::dl_push_clip_path_polygon(dl, tri[..], raven::CLIP_FILL_EVENODD) == raven::GfxError.Ok,
+        "clip-path polygon ok",
+    );
+    t.assert_eq(dl.cmds[idx_pg].text_len, 32, "3-vert polygon sideband is 8 + 24 = 32B");
+    t.assert_eq(dl.clip_depth, 4, "4 clip-paths increment clip_depth to 4");
+    t.assert_true(raven::dl_balance_clips(dl) == raven::GfxError.Ok && dl.clip_depth == 0, "clip-paths pop via CMD_POP_CLIP");
+
+    // Clip-path negative validation.
+    t.assert_true(
+        raven::dl_push_clip_path_circle(dl, 0.0, 0.0, -1.0) == raven::GfxError.InvalidArg,
+        "negative circle radius rejected",
+    );
+    t.assert_true(
+        raven::dl_push_clip_path_ellipse(dl, inf_f, 0.0, 10.0, 10.0) == raven::GfxError.InvalidArg,
+        "Inf ellipse cx rejected",
+    );
+    t.assert_true(
+        raven::dl_push_clip_path_polygon(dl, tri[0..2], raven::CLIP_FILL_NONZERO) == raven::GfxError.InvalidArg,
+        "2-vertex polygon rejected",
+    );
+    t.assert_true(
+        raven::dl_push_clip_path_polygon(dl, tri[..], 2) == raven::GfxError.InvalidArg,
+        "invalid fill_rule=2 rejected",
+    );
+    var verts33: raven::Point2D[33] = [raven::Point2D { .. }; 33];
+    t.assert_true(
+        raven::dl_push_clip_path_polygon(dl, verts33[..], raven::CLIP_FILL_NONZERO) == raven::GfxError.InvalidArg,
+        "33-vertex polygon rejected",
+    );
+
+    // 3. Blend & alpha-mask layer builders and validation.
+    let idx_bl = dl.cmds.len;
+    t.assert_true(
+        raven::dl_push_layer_blend(dl, 0.0, 0.0, 60.0, 60.0, raven::BLEND_MULTIPLY, 0.8) == raven::GfxError.Ok,
+        "blend layer ok",
+    );
+    t.assert_eq((dl.cmds[idx_bl].flags & raven::DL_FLAG_LAYER_MODE_MASK) >> 8, raven::LAYER_MODE_BLEND, "blend layer mode == 5");
+    t.assert_true(dl.cmds[idx_bl].p1 == 1.0, "BLEND_MULTIPLY encoded in p1 == 1.0");
+    t.assert_true(
+        raven::dl_push_layer_blend(dl, 0.0, 0.0, 60.0, 60.0, 16, 1.0) == raven::GfxError.InvalidArg,
+        "blend_mode=16 rejected",
+    );
+    let idx_am = dl.cmds.len;
+    t.assert_true(
+        raven::dl_push_layer_alpha_mask(dl, 0.0, 0.0, 60.0, 60.0) == raven::GfxError.Ok,
+        "alpha-mask layer ok",
+    );
+    t.assert_eq((dl.cmds[idx_am].flags & raven::DL_FLAG_LAYER_MODE_MASK) >> 8, raven::LAYER_MODE_ALPHA_MASK, "alpha-mask mode == 6");
+    let idx_sp = dl.cmds.len;
+    t.assert_true(raven::dl_push_mask_split(dl) == raven::GfxError.Ok, "mask split ok");
+    t.assert_eq(dl.cmds[idx_sp].kind, raven::CMD_MASK_CONTENT_SPLIT, "split emits CMD_MASK_CONTENT_SPLIT");
+    t.assert_true(raven::dl_balance_layers(dl) == raven::GfxError.Ok && dl.layer_depth == 0, "layers balanced");
+}
+
+fn push_v060_conic_and_clip_scene(dl: raven::DisplayList&) {
+    let no_r = raven::CornerRadii { .. };
+
+    // 1a. 4-quadrant conic-gradient (0deg top clockwise: Red, Green, Blue, Yellow) at (10,10,100,100).
+    let quad_stops: raven::GradientStop[8] = [
+        raven::GradientStop { pos: 0.0, rgba: 0xFF0000FF },
+        raven::GradientStop { pos: 0.25, rgba: 0xFF0000FF },
+        raven::GradientStop { pos: 0.25, rgba: 0x00FF00FF },
+        raven::GradientStop { pos: 0.5, rgba: 0x00FF00FF },
+        raven::GradientStop { pos: 0.5, rgba: 0x0000FFFF },
+        raven::GradientStop { pos: 0.75, rgba: 0x0000FFFF },
+        raven::GradientStop { pos: 0.75, rgba: 0xFFFF00FF },
+        raven::GradientStop { pos: 1.0, rgba: 0xFFFF00FF },
+    ];
+    let _ = raven::dl_push_conic_gradient(dl, 10.0, 10.0, 100.0, 100.0, 0.0, no_r, quad_stops[..]);
+
+    // 1b. Rotated from_deg=30deg hard-stop 2-half conic at (120,10,100,100) for diagonal & 0/360 wrap AA.
+    let half_stops: raven::GradientStop[4] = [
+        raven::GradientStop { pos: 0.0, rgba: 0xFF0000FF },
+        raven::GradientStop { pos: 0.5, rgba: 0xFF0000FF },
+        raven::GradientStop { pos: 0.5, rgba: 0x0000FFFF },
+        raven::GradientStop { pos: 1.0, rgba: 0x0000FFFF },
+    ];
+    let _ = raven::dl_push_conic_gradient(dl, 120.0, 10.0, 100.0, 100.0, 30.0, no_r, half_stops[..]);
+
+    // 1c. Repeating conic-gradient (8 alternating red/blue wedges) at (230,10,100,100).
+    let rep_stops: raven::GradientStop[4] = [
+        raven::GradientStop { pos: 0.0, rgba: 0xFF0000FF },
+        raven::GradientStop { pos: 0.125, rgba: 0xFF0000FF },
+        raven::GradientStop { pos: 0.125, rgba: 0x0000FFFF },
+        raven::GradientStop { pos: 0.25, rgba: 0x0000FFFF },
+    ];
+    let _ = raven::dl_push_conic_gradient(
+        dl, 230.0, 10.0, 100.0, 100.0, 0.0, no_r, rep_stops[..], 0.5, 0.5, true,
+    );
+
+    // 2a. clip-path: circle(40px at 50,170) clipping red 80x80 rect.
+    let _ = raven::dl_push_clip_path_circle(dl, 50.0, 170.0, 40.0);
+    let _ = raven::dl_push_rect(dl, 10.0, 130.0, 80.0, 80.0, 0.0, 0xFF0000FF);
+    let _ = raven::dl_pop_clip(dl);
+
+    // 2b. clip-path: ellipse(45px 25px at 150,170) clipping green 100x80 rect.
+    let _ = raven::dl_push_clip_path_ellipse(dl, 150.0, 170.0, 45.0, 25.0);
+    let _ = raven::dl_push_rect(dl, 100.0, 130.0, 100.0, 80.0, 0.0, 0x00FF00FF);
+    let _ = raven::dl_pop_clip(dl);
+
+    // 2c. clip-path: polygon(triangle, nonzero) clipping blue 90x90 rect.
+    let tri: raven::Point2D[3] = [
+        raven::Point2D { x: 250.0, y: 130.0 },
+        raven::Point2D { x: 290.0, y: 210.0 },
+        raven::Point2D { x: 210.0, y: 210.0 },
+    ];
+    let _ = raven::dl_push_clip_path_polygon(dl, tri[..], raven::CLIP_FILL_NONZERO);
+    let _ = raven::dl_push_rect(dl, 205.0, 125.0, 90.0, 90.0, 0.0, 0x0000FFFF);
+    let _ = raven::dl_pop_clip(dl);
+
+    // 2d. clip-path: polygon(5-point star, evenodd) centered at (345,170), radius 40.
+    let star: raven::Point2D[5] = [
+        raven::Point2D { x: 345.0, y: 130.0 },
+        raven::Point2D { x: 368.5, y: 202.4 },
+        raven::Point2D { x: 307.0, y: 157.6 },
+        raven::Point2D { x: 383.0, y: 157.6 },
+        raven::Point2D { x: 321.5, y: 202.4 },
+    ];
+    let _ = raven::dl_push_clip_path_polygon(dl, star[..], raven::CLIP_FILL_EVENODD);
+    let _ = raven::dl_push_rect(dl, 300.0, 125.0, 90.0, 90.0, 0.0, 0xFFFF00FF);
+    let _ = raven::dl_pop_clip(dl);
+}
+
+fn push_v060_blend_and_mask_scene(dl: raven::DisplayList&, mask_tex: u32) {
+    let no_r = raven::CornerRadii { .. };
+    let full_uv = raven::UvRect { u0: 0.0, v0: 0.0, u1: 1.0, v1: 1.0 };
+
+    // 3. mix-blend-mode over orange backdrop (#FF8040FF) across (10,230,380,50).
+    let _ = raven::dl_push_rect(dl, 10.0, 230.0, 380.0, 50.0, 0.0, 0xFF8040FF);
+    let _ = raven::dl_push_layer_blend(dl, 10.0, 230.0, 60.0, 50.0, raven::BLEND_MULTIPLY);
+    let _ = raven::dl_push_rect(dl, 10.0, 230.0, 60.0, 50.0, 0.0, 0x80FF80FF);
+    let _ = raven::dl_pop_layer(dl);
+
+    let _ = raven::dl_push_layer_blend(dl, 80.0, 230.0, 60.0, 50.0, raven::BLEND_SCREEN);
+    let _ = raven::dl_push_rect(dl, 80.0, 230.0, 60.0, 50.0, 0.0, 0x0080FFFF);
+    let _ = raven::dl_pop_layer(dl);
+
+    let _ = raven::dl_push_layer_blend(dl, 150.0, 230.0, 60.0, 50.0, raven::BLEND_DIFFERENCE);
+    let _ = raven::dl_push_rect(dl, 150.0, 230.0, 60.0, 50.0, 0.0, 0xFF8040FF);
+    let _ = raven::dl_pop_layer(dl);
+
+    let _ = raven::dl_push_layer_blend(dl, 220.0, 230.0, 50.0, 50.0, raven::BLEND_DIFFERENCE);
+    let _ = raven::dl_push_rect(dl, 220.0, 230.0, 50.0, 50.0, 0.0, 0xFFFFFFFF);
+    let _ = raven::dl_pop_layer(dl);
+
+    // Non-separable HSL blend mode: BLEND_COLOR with pure gray (#808080FF) desaturates backdrop to its Lum.
+    let _ = raven::dl_push_layer_blend(dl, 280.0, 230.0, 50.0, 50.0, raven::BLEND_COLOR);
+    let _ = raven::dl_push_rect(dl, 280.0, 230.0, 50.0, 50.0, 0.0, 0x808080FF);
+    let _ = raven::dl_pop_layer(dl);
+
+    // clip-path: inset with rounded corners at (270,295,110,55).
+    let inset_r = raven::EllipticalRadii {
+        tl_x: 16.0, tl_y: 16.0, tr_x: 16.0, tr_y: 16.0,
+        br_x: 16.0, br_y: 16.0, bl_x: 16.0, bl_y: 16.0,
+    };
+    let _ = raven::dl_push_clip_path_inset(dl, 280.0, 305.0, 90.0, 35.0, inset_r);
+    let _ = raven::dl_push_rect(dl, 270.0, 295.0, 110.0, 55.0, 0.0, 0xFF00FFFF);
+    let _ = raven::dl_pop_clip(dl);
+
+    // 4. LAYER_MODE_ALPHA_MASK: red->blue linear gradient clipped to white+alpha mask quads.
+    let rb_stops: raven::GradientStop[2] = [
+        raven::GradientStop { pos: 0.0, rgba: 0xFF0000FF },
+        raven::GradientStop { pos: 1.0, rgba: 0x0000FFFF },
+    ];
+    let _ = raven::dl_push_layer_alpha_mask(dl, 10.0, 295.0, 160.0, 55.0);
+    let _ = raven::dl_push_gradient(
+        dl, 10.0, 295.0, 160.0, 55.0, raven::GradientKind.Linear, 90.0, no_r, rb_stops[..],
+    );
+    let _ = raven::dl_push_mask_split(dl);
+    // Left half of mask_tex is 100% alpha white, right half is 50% alpha white.
+    let uv_full_a = raven::UvRect { u0: 0.0, v0: 0.0, u1: 0.5, v1: 1.0 };
+    let uv_half_a = raven::UvRect { u0: 0.5, v0: 0.0, u1: 1.0, v1: 1.0 };
+    let _ = raven::dl_push_image_subrect(dl, mask_tex, 20.0, 305.0, 40.0, 35.0, uv_full_a);
+    let _ = raven::dl_push_image_subrect(dl, mask_tex, 110.0, 305.0, 40.0, 35.0, uv_full_a);
+    let _ = raven::dl_pop_layer(dl);
+
+    // Half-alpha mask quad over solid green fill at (190,295,60,55).
+    let _ = raven::dl_push_layer_alpha_mask(dl, 190.0, 295.0, 60.0, 55.0);
+    let _ = raven::dl_push_rect(dl, 190.0, 295.0, 60.0, 55.0, 0.0, 0x00FF00FF);
+    let _ = raven::dl_push_mask_split(dl);
+    let _ = raven::dl_push_image_subrect(dl, mask_tex, 200.0, 305.0, 40.0, 35.0, uv_half_a);
+    let _ = raven::dl_pop_layer(dl);
+    let _ = full_uv;
+}
+
+fn check_v060_conic_pixels(t: lit::T&, cap: const u8[:], cw: i32) {
+    // 1a: 4 quadrants (TR=red, BR=green, BL=blue, TL=yellow) + finite non-black center.
+    let tr_r, tr_g, tr_b, _ = px_at(cap, cw, 85, 35);
+    let br_r, br_g, br_b, _ = px_at(cap, cw, 85, 85);
+    let bl_r, bl_g, bl_b, _ = px_at(cap, cw, 35, 85);
+    let tl_r, tl_g, tl_b, _ = px_at(cap, cw, 35, 35);
+    let ct_r, ct_g, ct_b, _ = px_at(cap, cw, 60, 60);
+    t.assert_true(tr_r > 235 && tr_g < 15 && tr_b < 15, "conic Q1 (0-90deg) is red");
+    t.assert_true(br_g > 235 && br_r < 15 && br_b < 15, "conic Q2 (90-180deg) is green");
+    t.assert_true(bl_b > 235 && bl_r < 15 && bl_g < 15, "conic Q3 (180-270deg) is blue");
+    t.assert_true(tl_r > 235 && tl_g > 235 && tl_b < 15, "conic Q4 (270-360deg) is yellow");
+    t.assert_true((ct_r as i32) + ct_g + ct_b > 100, "conic center guarded without singularity");
+
+    // 1b: from_deg=30deg hard-stop + 0/360deg wrap seams both produce smooth AA pixels.
+    var wrap_aa: i32 = 0;
+    var hard_aa: i32 = 0;
+    for y in 15..105 {
+        for x in 125..215 {
+            let r, _, b, _ = px_at(cap, cw, x as! i32, y as! i32);
+            if r > 30 && b > 30 {
+                if y < 60 { wrap_aa += 1; } else { hard_aa += 1; }
+            }
+        }
+    }
+    t.assert_true(wrap_aa >= 15, "conic 0/360deg wrap seam has analytical AA");
+    t.assert_true(hard_aa >= 15, "conic 180deg hard-stop seam has analytical AA");
+
+    // 1c: repeating conic-gradient alternates 8 red/blue wedges around (280,60).
+    let w0_r, _, w0_b, _ = px_at(cap, cw, 294, 26); // ~22.5deg -> red
+    let w1_r, _, w1_b, _ = px_at(cap, cw, 314, 46); // ~67.5deg -> blue
+    let w2_r, _, w2_b, _ = px_at(cap, cw, 314, 74); // ~112.5deg -> red
+    let w3_r, _, w3_b, _ = px_at(cap, cw, 294, 94); // ~157.5deg -> blue
+    t.assert_true(w0_r > 230 && w0_b < 20, "repeating conic wedge 0 is red");
+    t.assert_true(w1_b > 230 && w1_r < 20, "repeating conic wedge 1 is blue");
+    t.assert_true(w2_r > 230 && w2_b < 20, "repeating conic wedge 2 is red");
+    t.assert_true(w3_b > 230 && w3_r < 20, "repeating conic wedge 3 is blue");
+}
+
+fn check_v060_clip_blend_mask_pixels(t: lit::T&, cap: const u8[:], cw: i32) {
+    // 2a-2b: circle and ellipse clip-paths.
+    let ci_in, _, _, _ = px_at(cap, cw, 50, 170);
+    let ci_out, _, _, _ = px_at(cap, cw, 14, 134);
+    t.assert_true(ci_in > 235 && ci_out < 15, "clip-path circle keeps center and clips corner");
+
+    let _, el_in, _, _ = px_at(cap, cw, 185, 170);
+    let _, el_out, _, _ = px_at(cap, cw, 150, 136);
+    t.assert_true(el_in > 235 && el_out < 15, "clip-path ellipse keeps x-wing and clips y-outside");
+
+    // 2c: triangle polygon clip-path (nonzero).
+    let _, _, tr_in, _ = px_at(cap, cw, 250, 190);
+    let _, _, tr_out_l, _ = px_at(cap, cw, 218, 140);
+    let _, _, tr_out_r, _ = px_at(cap, cw, 282, 140);
+    t.assert_true(tr_in > 235 && tr_out_l < 15 && tr_out_r < 15, "clip-path triangle keeps interior and clips outside");
+
+    // 2d: 5-point star polygon clip-path (evenodd punches out center pentagon!).
+    let st_hole_r, st_hole_g, _, _ = px_at(cap, cw, 345, 170);
+    let st_tip_r, st_tip_g, _, _ = px_at(cap, cw, 345, 144);
+    let st_out_r, st_out_g, _, _ = px_at(cap, cw, 305, 130);
+    t.assert_true(st_hole_r < 15 && st_hole_g < 15, "evenodd star center pentagon is punched out");
+    t.assert_true(st_tip_r > 230 && st_tip_g > 230, "evenodd star outer tip is filled yellow");
+    t.assert_true(st_out_r < 15 && st_out_g < 15, "evenodd star outside corner is clipped");
+
+    // 3: mix-blend-mode multiply, screen, difference over #FF8040.
+    let bm_r, bm_g, bm_b, _ = px_at(cap, cw, 40, 255);
+    t.assert_true(
+        bm_r >= 120 && bm_r <= 136 && bm_g >= 120 && bm_g <= 136 && bm_b >= 24 && bm_b <= 40,
+        "mix-blend-mode multiply matches W3C formula",
+    );
+    let bs_r, bs_g, bs_b, _ = px_at(cap, cw, 110, 255);
+    t.assert_true(
+        bs_r > 245 && bs_g >= 182 && bs_g <= 200 && bs_b > 245,
+        "mix-blend-mode screen matches W3C formula",
+    );
+    let bd0_r, bd0_g, bd0_b, _ = px_at(cap, cw, 180, 255);
+    t.assert_true(bd0_r < 10 && bd0_g < 10 && bd0_b < 10, "mix-blend-mode difference(C, C) == black");
+    let bd1_r, bd1_g, bd1_b, _ = px_at(cap, cw, 245, 255);
+    t.assert_true(
+        bd1_r < 10 && bd1_g >= 120 && bd1_g <= 135 && bd1_b >= 184 && bd1_b <= 198,
+        "mix-blend-mode difference(C, white) == 1 - C",
+    );
+    // HSL BLEND_COLOR with gray (#808080) over #FF8040 -> Lum = 0.3*1 + 0.59*0.5 + 0.11*0.25 = 0.6225 (~159).
+    let bc_r, bc_g, bc_b, _ = px_at(cap, cw, 305, 255);
+    t.assert_true(
+        bc_r >= 150 && bc_r <= 168 && bc_g >= 150 && bc_g <= 168 && bc_b >= 150 && bc_b <= 168,
+        "mix-blend-mode HSL color desaturates to backdrop luminance",
+    );
+
+    // clip-path: inset rounded corners.
+    let in_ct_r, _, in_ct_b, _ = px_at(cap, cw, 325, 322);
+    let in_co_r, _, in_co_b, _ = px_at(cap, cw, 282, 307);
+    let in_ou_r, _, in_ou_b, _ = px_at(cap, cw, 274, 322);
+    t.assert_true(in_ct_r > 235 && in_ct_b > 235, "clip-path inset keeps center magenta");
+    t.assert_true(in_co_r < 15 && in_co_b < 15, "clip-path inset clips rounded corner");
+    t.assert_true(in_ou_r < 15 && in_ou_b < 15, "clip-path inset clips outside inset box");
+
+    // 4: LAYER_MODE_ALPHA_MASK red->blue gradient clipped to opaque + 50% alpha mask quads.
+    let am_lr, _, am_lb, _ = px_at(cap, cw, 35, 322);
+    let am_gr, am_gg, am_gb, _ = px_at(cap, cw, 85, 322);
+    let am_rr, _, am_rb, _ = px_at(cap, cw, 135, 322);
+    let _, am_hg, _, _ = px_at(cap, cw, 220, 322);
+    let _, am_ho, _, _ = px_at(cap, cw, 193, 298);
+    t.assert_true(am_lr > 180 && am_lb < 70, "alpha-mask left mask quad reveals red gradient");
+    t.assert_true(am_gr < 15 && am_gg < 15 && am_gb < 15, "alpha-mask unmasked gap stays black");
+    t.assert_true(am_rb > 180 && am_rr < 70, "alpha-mask right mask quad reveals blue gradient");
+    t.assert_true(am_hg >= 115 && am_hg <= 140 && am_ho < 15, "alpha-mask 50% alpha scales source to ~50%");
+}
+
+fn build_alpha_mask_test_tex() -> u8[64] {
+    var px: u8[64] = [0; 64];
+    for y in 4 {
+        for x in 4 {
+            let off = (y * 4 + x) * 4;
+            px[off] = 255;
+            px[off + 1] = 255;
+            px[off + 2] = 255;
+            px[off + 3] = if x < 2 { 255 } else { 128 };
+        }
+    }
+    return px;
+}
+
+fn test_v060_vulkan_and_null_verification(t: lit::T&) {
+    let mpx = build_alpha_mask_test_tex();
+
+    // Part A: Null backend execution including malformed v0.6.0 commands.
+    let null_cfg = raven::GfxConfig {
+        backend:               raven::GfxBackend.Null,
+        headless:              true,
+        disable_render_thread: true,
+    };
+    let nerr = raven::gfx_init(null_cfg);
+    if nerr != raven::GfxError.LibraryNotFound {
+        t.assert_true(nerr == raven::GfxError.Ok, "v0.6.0 Null init ok");
+        let nwin, nwerr = raven::create_canvas_window("v0.6.0 Null", 400, 360);
+        t.assert_true(nwerr == raven::GfxError.Ok, "v0.6.0 Null window ok");
+        let ntex = raven::texture_create_rgba(mpx[..], 4, 4);
+        var ndl = raven::DisplayList { .. };
+        raven::init_display_list(ndl);
+        push_v060_conic_and_clip_scene(ndl);
+        push_v060_blend_and_mask_scene(ndl, ntex);
+        // Malformed v0.6.0 commands (fail-closed, must not crash).
+        ndl.cmds.push(raven::DisplayCmd {
+            kind:  raven::CMD_GRADIENT,
+            flags: raven::DL_FLAG_GRAD_CONIC | raven::DL_FLAG_GRAD_RADIAL,
+            w:     40.0,
+            h:     40.0,
+        });
+        ndl.cmds.push(raven::DisplayCmd { kind: raven::CMD_PUSH_CLIP_PATH, text_start: 0, text_len: 4 });
+        ndl.cmds.push(raven::DisplayCmd { kind: raven::CMD_POP_CLIP });
+        ndl.cmds.push(raven::DisplayCmd {
+            kind:  raven::CMD_PUSH_LAYER,
+            flags: raven::LAYER_MODE_BLEND << 8,
+            w:     40.0,
+            h:     40.0,
+            p0:    1.0,
+            p1:    99.0,
+        });
+        ndl.cmds.push(raven::DisplayCmd { kind: raven::CMD_POP_LAYER });
+        ndl.cmds.push(raven::DisplayCmd {
+            kind:  raven::CMD_PUSH_LAYER,
+            flags: raven::LAYER_MODE_ALPHA_MASK << 8,
+            w:     40.0,
+            h:     40.0,
+            p0:    1.0,
+        });
+        ndl.cmds.push(raven::DisplayCmd { kind: raven::CMD_POP_LAYER });
+        t.assert_true(raven::submit_display_list(nwin, ndl) == raven::GfxError.Ok, "v0.6.0 Null submit ok");
+        t.assert_true(raven::gfx_draw_frame(), "v0.6.0 Null draw_frame ok");
+        raven::texture_destroy(ntex);
+        raven::gfx_shutdown();
+    }
+
+    // Part B: Live Vulkan pixel verification.
+    let cfg = raven::GfxConfig {
+        backend:               raven::GfxBackend.Vulkan,
+        headless:              false,
+        disable_vsync:         true,
+        disable_render_thread: true,
+        ui_scale:              1.0,
+    };
+    let ierr = raven::gfx_init(cfg);
+    if ierr != raven::GfxError.Ok {
+        lit::skip(t, "Vulkan backend unavailable; v0.6.0 pixel verification skipped");
+        return;
+    }
+    defer raven::gfx_shutdown();
+    raven::error_capture_enable(true);
+
+    var win, werr = raven::create_canvas_window_ex("v0.6.0 GPU", 400, 360, raven::WIN_FLAG_HIDDEN);
+    if werr != raven::GfxError.Ok {
+        lit::skip(t, "Hidden Vulkan window unavailable; v0.6.0 pixel verification skipped");
+        return;
+    }
+    raven::set_window_clear_color(win, 0x000000FF);
+
+    let mask_tex = raven::texture_create_rgba(mpx[..], 4, 4);
+    var dl = raven::DisplayList { .. };
+    raven::init_display_list(dl);
+    push_v060_conic_and_clip_scene(dl);
+    push_v060_blend_and_mask_scene(dl, mask_tex);
+
+    t.assert_true(raven::submit_display_list(win, dl) == raven::GfxError.Ok, "v0.6.0 GPU submit ok");
+    t.assert_true(raven::gfx_draw_frame(), "v0.6.0 GPU draw_frame ok");
+
+    var err_code: i32     = 0;
+    var err_sev:  i32     = 0;
+    var err_buf:  u8[256] = [0; 256];
+    let _, has_err = raven::poll_error(err_code, err_sev, err_buf[..]);
+    t.assert_false(has_err, "v0.6.0 draw completed with zero Raven errors");
+
+    var cap: u8[>..] = [];
+    let cw, ch, cok = raven::capture_window_rgba(win, cap);
+    if !cok || cw < 395 || ch < 355 {
+        lit::skip(t, "Vulkan capture unavailable");
+        return;
+    }
+    check_v060_conic_pixels(t, cap[..], cw);
+    check_v060_clip_blend_mask_pixels(t, cap[..], cw);
+    raven::texture_destroy(mask_tex);
+}
+
 fn main() {
     var runner = lit::new_runner("goose-raven Standalone Bridge Suite", lit::Verbosity.Verbose);
     lit::run_case(runner, "1. DisplayList Primitives & Clear", test_display_list_primitives);
@@ -2012,6 +2496,8 @@ fn main() {
     lit::run_case(runner, "13. v0.5.0 Builders & Limits (32 Stops, Drop-Shadow)", test_v050_builders_and_limits);
     lit::run_case(runner, "14. v0.5.0 Vulkan GPU Shaders & Pixel Verification", test_v050_vulkan_and_null_verification);
     lit::run_case(runner, "15. v0.5.1 Gradient Hard-Stop & Repeating Seam AA", test_v051_gradient_hardstop_aa);
+    lit::run_case(runner, "16. v0.6.0 Builders & Limits (Conic, ClipPath, Blend, Mask)", test_v060_builders_and_limits);
+    lit::run_case(runner, "17. v0.6.0 Vulkan Pixel Verification (Conic, ClipPath, Blend, Mask)", test_v060_vulkan_and_null_verification);
     let ok = lit::finish(runner);
     assert(ok);
 }

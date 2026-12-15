@@ -72,6 +72,41 @@ static void gr_sin_cos_deg(float deg, float *out_s, float *out_c) {
     }
 }
 
+static float gr_atan_unit(float z) {
+    float offset = 0.0f;
+    float u = z;
+    if (z > 0.41421356237f) {
+        offset = 0.78539816339f;
+        u = (z - 1.0f) / (z + 1.0f);
+    }
+    float u2 = u * u;
+    float p = u * (1.0f - u2 * (1.0f / 3.0f
+        - u2 * (1.0f / 5.0f
+        - u2 * (1.0f / 7.0f
+        - u2 * (1.0f / 9.0f
+        - u2 * (1.0f / 11.0f))))));
+    return offset + p;
+}
+
+static float gr_atan2f(float y, float x) {
+    if (!gr_is_finite(y) || !gr_is_finite(x)) {
+        return 0.0f;
+    }
+    float ax = gr_fabsf(x);
+    float ay = gr_fabsf(y);
+    if (ax == 0.0f && ay == 0.0f) {
+        return 0.0f;
+    }
+    float a = (ay > ax) ? (1.57079632679f - gr_atan_unit(ax / ay)) : gr_atan_unit(ay / ax);
+    if (x < 0.0f) {
+        a = 3.14159265359f - a;
+    }
+    if (y < 0.0f) {
+        a = -a;
+    }
+    return a;
+}
+
 static uint32_t gr_read_u32_le(const uint8_t *p) {
     return (uint32_t)p[0]
         | ((uint32_t)p[1] << 8)
@@ -353,17 +388,8 @@ static void gr_calc_bounded_dims(
 }
 
 // ============================================================================
-// 2D Affine Transform Stack (`GrMat2D`)
+// 2D Affine Transform Stack (`GrMat2D`, typedef in raven_bridge.c)
 // ============================================================================
-
-typedef struct {
-    float a;
-    float b;
-    float c;
-    float d;
-    float tx;
-    float ty;
-} GrMat2D;
 
 static GrMat2D gr_mat_identity(void) {
     GrMat2D m = { 1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f };
@@ -1778,6 +1804,7 @@ static void draw_inset_shadow8(
 
 typedef struct {
     int      is_radial;
+    int      is_conic;
     int      repeating;
     float    angle_deg;
     float    cx;
@@ -1801,7 +1828,7 @@ static int try_draw_gradient_gpu(
     const GrClipEntry    *clips,
     int                   clip_depth
 ) {
-    if (g->stop_count != 2 || !gr_radii8_is_uniform_circular(radii)) {
+    if (g->is_conic || g->stop_count != 2 || !gr_radii8_is_uniform_circular(radii)) {
         return 0;
     }
     for (int i = 0; i < clip_depth; i++) {
@@ -1919,6 +1946,10 @@ static int gr_decode_gradient(
 
     memset(out, 0, sizeof(*out));
     out->is_radial = ((c->flags & GR_DL_FLAG_GRAD_RADIAL) != 0u) ? 1 : 0;
+    out->is_conic  = ((c->flags & GR_DL_FLAG_GRAD_CONIC) != 0u) ? 1 : 0;
+    if (out->is_radial && out->is_conic) {
+        return 0;
+    }
     out->repeating = ((c->flags & GR_DL_FLAG_GRAD_REPEATING) != 0u) ? 1 : 0;
     out->angle_deg = c->p1;
     out->cx = 0.5f;
@@ -2051,6 +2082,62 @@ static void gr_accum_grad_span(
     }
 }
 
+static void gr_accum_grad_repeating_span(
+    const GrGradientSpec *g,
+    float                 a_raw,
+    float                 b_raw,
+    float                 p0,
+    float                 p_last,
+    float                 period,
+    float                 acc[4]
+) {
+    float len_raw = b_raw - a_raw;
+    if (!gr_is_finite(len_raw) || !(len_raw > 1e-7f) || !gr_is_finite((a_raw - p0) / period)) {
+        return;
+    }
+    float full_f = gr_floorf(len_raw / period);
+    float rem = len_raw - full_f * period;
+    if (full_f > 0.0f) {
+        float p_acc[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+        gr_accum_grad_span(g, p0, p_last, p_acc);
+        acc[0] += p_acc[0] * full_f;
+        acc[1] += p_acc[1] * full_f;
+        acc[2] += p_acc[2] * full_f;
+        acc[3] += p_acc[3] * full_f;
+    }
+    if (rem > 1e-7f) {
+        float rel_a = (a_raw - p0) / period;
+        float u0 = gr_clampf(p0 + (rel_a - gr_floorf(rel_a)) * period, p0, p_last);
+        float u1 = u0 + rem;
+        if (u1 <= p_last) {
+            gr_accum_grad_span(g, u0, u1, acc);
+        } else {
+            gr_accum_grad_span(g, u0, p_last, acc);
+            gr_accum_grad_span(g, p0, gr_minf(p0 + (u1 - p_last), p_last), acc);
+        }
+    }
+}
+
+static void gr_accum_grad_conic_interval(
+    const GrGradientSpec *g,
+    float                 u0,
+    float                 u1,
+    int                   is_rep,
+    float                 p0,
+    float                 p_last,
+    float                 period,
+    float                 acc[4]
+) {
+    if (!(u1 > u0)) {
+        return;
+    }
+    if (is_rep) {
+        gr_accum_grad_repeating_span(g, u0, u1, p0, p_last, period, acc);
+    } else {
+        gr_accum_grad_span(g, u0, u1, acc);
+    }
+}
+
 static void gr_eval_gradient_stops(
     const GrGradientSpec *g,
     float                 t_raw,
@@ -2079,9 +2166,70 @@ static void gr_eval_gradient_stops(
         }
     }
 
+    // Analytical 1px box-filter AA for conic angular seams and 0/360deg wrap seam.
+    if (g->is_conic && gr_is_finite(dt_px) && dt_px > 1e-7f) {
+        float w_dt = gr_minf(dt_px, 1.0f);
+        float half = 0.5f * w_dt;
+        float eps = 1e-5f * w_dt;
+        float a_c = t_raw - half;
+        float b_c = t_raw + half;
+        int need_aa = 1;
+        if (w_dt < 0.9999f && a_c >= 0.0f && b_c <= 1.0f) {
+            if (!is_rep && (b_c <= p0 + eps || a_c >= p_last - eps)) {
+                need_aa = 0;
+            } else if (!is_rep || w_dt < period) {
+                float t_lo = is_rep ? (t - half) : a_c;
+                float t_hi = is_rep ? (t + half) : b_c;
+                if (t_lo >= p0 - eps && t_hi <= p_last + eps) {
+                    int seg = n - 2;
+                    for (int i = 0; i < n - 1; i++) {
+                        if (t <= g->stop_pos[i + 1]) {
+                            seg = i;
+                            break;
+                        }
+                    }
+                    float s0 = g->stop_pos[seg];
+                    float s1 = g->stop_pos[seg + 1];
+                    if (t_lo >= s0 - eps && t_hi <= s1 + eps && (s1 - s0) > 1e-6f) {
+                        need_aa = 0;
+                    }
+                }
+            }
+        }
+        if (need_aa) {
+            float acc[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+            if (w_dt >= 0.9999f) {
+                gr_accum_grad_conic_interval(g, 0.0f, 1.0f, is_rep, p0, p_last, period, acc);
+                w_dt = 1.0f;
+            } else if (a_c < 0.0f) {
+                gr_accum_grad_conic_interval(g, a_c + 1.0f, 1.0f, is_rep, p0, p_last, period, acc);
+                gr_accum_grad_conic_interval(g, 0.0f, b_c, is_rep, p0, p_last, period, acc);
+            } else if (b_c > 1.0f) {
+                gr_accum_grad_conic_interval(g, a_c, 1.0f, is_rep, p0, p_last, period, acc);
+                gr_accum_grad_conic_interval(g, 0.0f, b_c - 1.0f, is_rep, p0, p_last, period, acc);
+            } else {
+                gr_accum_grad_conic_interval(g, a_c, b_c, is_rep, p0, p_last, period, acc);
+            }
+            float inv_w = 1.0f / w_dt;
+            float ca = gr_clampf(acc[3] * inv_w, 0.0f, 1.0f);
+            float cr = 0.0f, cg = 0.0f, cb = 0.0f;
+            if (ca > 1e-5f) {
+                float inv_a = inv_w / ca;
+                cr = gr_clampf(acc[0] * inv_a, 0.0f, 1.0f);
+                cg = gr_clampf(acc[1] * inv_a, 0.0f, 1.0f);
+                cb = gr_clampf(acc[2] * inv_a, 0.0f, 1.0f);
+            }
+            *out_r = cr;
+            *out_g = cg;
+            *out_b = cb;
+            *out_a = ca;
+            return;
+        }
+    }
+
     // Analytical 1px box-filter AA when the pixel footprint [t - 0.5*dt_px, t + 0.5*dt_px]
     // straddles a hard stop, stop boundary, or repeating wrap seam.
-    if (gr_is_finite(dt_px) && dt_px > 1e-7f) {
+    if (!g->is_conic && gr_is_finite(dt_px) && dt_px > 1e-7f) {
         float half = 0.5f * dt_px;
         float eps = 1e-5f * dt_px;
         float a_raw = t_raw - half;
@@ -2120,27 +2268,7 @@ static void gr_eval_gradient_stops(
             if (need_aa) {
                 float acc[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
                 if (is_rep) {
-                    float full_f = gr_floorf(len_raw / period);
-                    float rem = len_raw - full_f * period;
-                    if (full_f > 0.0f) {
-                        float p_acc[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-                        gr_accum_grad_span(g, p0, p_last, p_acc);
-                        acc[0] += p_acc[0] * full_f;
-                        acc[1] += p_acc[1] * full_f;
-                        acc[2] += p_acc[2] * full_f;
-                        acc[3] += p_acc[3] * full_f;
-                    }
-                    if (rem > 1e-7f) {
-                        float rel_a = (a_raw - p0) / period;
-                        float u0 = gr_clampf(p0 + (rel_a - gr_floorf(rel_a)) * period, p0, p_last);
-                        float u1 = u0 + rem;
-                        if (u1 <= p_last) {
-                            gr_accum_grad_span(g, u0, u1, acc);
-                        } else {
-                            gr_accum_grad_span(g, u0, p_last, acc);
-                            gr_accum_grad_span(g, p0, gr_minf(p0 + (u1 - p_last), p_last), acc);
-                        }
-                    }
+                    gr_accum_grad_repeating_span(g, a_raw, b_raw, p0, p_last, period, acc);
                 } else {
                     gr_accum_grad_span(g, a_raw, b_raw, acc);
                 }
@@ -2216,7 +2344,33 @@ static void gr_eval_gradient_pixel(
 ) {
     float t = 0.0f;
     float dt_px = dt_px_lin;
-    if (g->is_radial) {
+    if (g->is_conic) {
+        float cx_px = g->cx * w;
+        float cy_px = g->cy * h;
+        float px = lx - cx_px;
+        float py = ly - cy_px;
+        float r2 = px * px + py * py;
+        float r = gr_sqrtf(r2);
+        if (r < 0.5f) {
+            t = 0.5f;
+            dt_px = 1.0f;
+        } else {
+            float theta = gr_atan2f(px, -py);
+            float ang_turns = g->angle_deg * (1.0f / 360.0f);
+            ang_turns = ang_turns - gr_floorf(ang_turns);
+            float rel = theta * 0.15915494309189535f - ang_turns;
+            t = rel - gr_floorf(rel);
+            if (!gr_is_finite(t) || t < 0.0f || t >= 1.0f) {
+                t = 0.0f;
+            }
+            float inv_2pi_r2 = 0.15915494309189535f / r2;
+            float gt_x = -py * inv_2pi_r2;
+            float gt_y =  px * inv_2pi_r2;
+            float dtx = gt_x * dlx_dpx + gt_y * dly_dpx;
+            float dty = gt_x * dlx_dpy + gt_y * dly_dpy;
+            dt_px = gr_minf(gr_sqrtf(dtx * dtx + dty * dty), 1.0f);
+        }
+    } else if (g->is_radial) {
         float u = (w > 0.0f) ? (lx / w) : 0.5f;
         float v = (h > 0.0f) ? (ly / h) : 0.5f;
         float du = (u - g->cx) / g->rx;
@@ -2276,6 +2430,7 @@ static GrRid resolve_gradient_tex(
         key = gr_fnv1a_i32(key, gr_q_halfpx(radii->ry[i]));
     }
     key = gr_fnv1a_i32(key, g->is_radial);
+    key = gr_fnv1a_i32(key, g->is_conic);
     key = gr_fnv1a_i32(key, g->repeating);
     key = gr_fnv1a_i32(key, gr_q_halfpx(g->angle_deg * 8.0f));
     key = gr_fnv1a_i32(key, gr_q_halfpx(g->cx * 256.0f));
@@ -2456,11 +2611,292 @@ static void gr_soft_blend_over(GrSoftBuf *buf, int px, int py, float r, float g,
     dst[3] = a  + dst[3] * inv_a;
 }
 
-static float gr_soft_clip_cov(float wx, float wy, const GrClipEntry *clips, int depth) {
+static int gr_decode_clip_path(
+    const GrWindowSlot *slot,
+    const GrDisplayCmd *c,
+    GrMat2D             xform,
+    GrClipEntry        *out
+) {
+    memset(out, 0, sizeof(*out));
+    GrMat2D inv_m;
+    if (!gr_mat_invert(xform, &inv_m)) {
+        return 0;
+    }
+    float det = gr_fabsf(xform.a * xform.d - xform.b * xform.c);
+    float px_scale = gr_sqrtf(det);
+    if (!gr_is_finite(px_scale) || px_scale <= 1e-6f) {
+        return 0;
+    }
+    const uint8_t *sb = NULL;
+    size_t sb_len = 0u;
+    if (!gr_sideband_slice(slot, c, &sb, &sb_len) || sb_len < 8u) {
+        return 0;
+    }
+    uint32_t pkind = gr_read_u32_le(sb);
+    uint32_t cor = gr_read_u32_le(sb + 4u);
+    float ax0 = 0.0f, ay0 = 0.0f, ax1 = 0.0f, ay1 = 0.0f;
+
+    if (pkind == GR_CLIP_PATH_INSET) {
+        if (sb_len != 56u || cor != 0u) {
+            return 0;
+        }
+        float ix = gr_read_f32_le(sb + 8u);
+        float iy = gr_read_f32_le(sb + 12u);
+        float iw = gr_read_f32_le(sb + 16u);
+        float ih = gr_read_f32_le(sb + 20u);
+        if (!gr_is_finite(ix) || !gr_is_finite(iy) || !gr_is_finite(iw) || !gr_is_finite(ih)
+            || iw < 0.0f || ih < 0.0f)
+        {
+            return 0;
+        }
+        GrRadii8 raw_r;
+        for (int k = 0; k < 4; k++) {
+            raw_r.rx[k] = gr_read_f32_le(sb + 24u + (size_t)k * 8u);
+            raw_r.ry[k] = gr_read_f32_le(sb + 24u + (size_t)k * 8u + 4u);
+            if (!gr_is_finite(raw_r.rx[k]) || !gr_is_finite(raw_r.ry[k])) {
+                return 0;
+            }
+        }
+        gr_clamp_radii8(iw, ih, &raw_r, &out->radii);
+        out->local_x = ix;
+        out->local_y = iy;
+        out->local_w = iw;
+        out->local_h = ih;
+        gr_mat_transform_aabb(xform, ix, iy, iw, ih, &ax0, &ay0, &ax1, &ay1);
+    } else if (pkind == GR_CLIP_PATH_CIRCLE) {
+        if (sb_len != 20u || cor != 0u) {
+            return 0;
+        }
+        float cx = gr_read_f32_le(sb + 8u);
+        float cy = gr_read_f32_le(sb + 12u);
+        float r = gr_read_f32_le(sb + 16u);
+        if (!gr_is_finite(cx) || !gr_is_finite(cy) || !gr_is_finite(r) || r < 0.0f) {
+            return 0;
+        }
+        out->local_x = cx;
+        out->local_y = cy;
+        out->local_w = r;
+        out->local_h = r;
+        gr_mat_transform_aabb(xform, cx - r, cy - r, r * 2.0f, r * 2.0f, &ax0, &ay0, &ax1, &ay1);
+    } else if (pkind == GR_CLIP_PATH_ELLIPSE) {
+        if (sb_len != 24u || cor != 0u) {
+            return 0;
+        }
+        float cx = gr_read_f32_le(sb + 8u);
+        float cy = gr_read_f32_le(sb + 12u);
+        float rx = gr_read_f32_le(sb + 16u);
+        float ry = gr_read_f32_le(sb + 20u);
+        if (!gr_is_finite(cx) || !gr_is_finite(cy) || !gr_is_finite(rx) || !gr_is_finite(ry)
+            || rx < 0.0f || ry < 0.0f)
+        {
+            return 0;
+        }
+        out->local_x = cx;
+        out->local_y = cy;
+        out->local_w = rx;
+        out->local_h = ry;
+        gr_mat_transform_aabb(xform, cx - rx, cy - ry, rx * 2.0f, ry * 2.0f, &ax0, &ay0, &ax1, &ay1);
+    } else if (pkind == GR_CLIP_PATH_POLYGON) {
+        if ((cor >> 17) != 0u) {
+            return 0;
+        }
+        uint32_t n = cor & 0xFFFFu;
+        uint32_t frule = (cor >> 16) & 1u;
+        if (n < 3u || n > (uint32_t)GR_MAX_CLIP_POLYGON_VERTS || sb_len != 8u + (size_t)n * 8u) {
+            return 0;
+        }
+        for (uint32_t k = 0; k < n; k++) {
+            float vx = gr_read_f32_le(sb + 8u + (size_t)k * 8u);
+            float vy = gr_read_f32_le(sb + 8u + (size_t)k * 8u + 4u);
+            if (!gr_is_finite(vx) || !gr_is_finite(vy)) {
+                return 0;
+            }
+            float wx = 0.0f, wy = 0.0f;
+            gr_mat_apply(xform, vx, vy, &wx, &wy);
+            if (!gr_is_finite(wx) || !gr_is_finite(wy)) {
+                return 0;
+            }
+            if (k == 0u) {
+                ax0 = ax1 = wx;
+                ay0 = ay1 = wy;
+            } else {
+                if (wx < ax0) { ax0 = wx; }
+                if (wx > ax1) { ax1 = wx; }
+                if (wy < ay0) { ay0 = wy; }
+                if (wy > ay1) { ay1 = wy; }
+            }
+        }
+        out->poly_count = n;
+        out->fill_rule = frule;
+        out->poly_text_start = c->text_start + 8u;
+    } else {
+        return 0;
+    }
+
+    if (!gr_is_finite(ax0) || !gr_is_finite(ay0) || !gr_is_finite(ax1) || !gr_is_finite(ay1)
+        || !gr_is_finite(ax1 - ax0) || !gr_is_finite(ay1 - ay0))
+    {
+        return 0;
+    }
+    out->x = ax0;
+    out->y = ay0;
+    out->w = ax1 - ax0;
+    out->h = ay1 - ay0;
+    out->path_kind = pkind;
+    out->inv_xform = inv_m;
+    out->px_scale = px_scale;
+    return 1;
+}
+
+static int gr_polygon_point_inside(
+    const float *vx,
+    const float *vy,
+    uint32_t     n,
+    uint32_t     fill_rule,
+    float        px,
+    float        py
+) {
+    int winding = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t j = (i + 1u < n) ? (i + 1u) : 0u;
+        float ax = vx[i], ay = vy[i];
+        float bx = vx[j], by = vy[j];
+        if (ay <= py) {
+            if (by > py) {
+                float cross = (bx - ax) * (py - ay) - (px - ax) * (by - ay);
+                if (cross > 0.0f) { winding++; }
+            }
+        } else {
+            if (by <= py) {
+                float cross = (bx - ax) * (py - ay) - (px - ax) * (by - ay);
+                if (cross < 0.0f) { winding--; }
+            }
+        }
+    }
+    return (fill_rule == GR_CLIP_FILL_EVENODD) ? ((winding & 1) != 0) : (winding != 0);
+}
+
+static float gr_clip_path_cov(
+    const GrWindowSlot *slot,
+    float               wx,
+    float               wy,
+    float               inv_sx,
+    float               inv_sy,
+    const GrClipEntry  *cl
+) {
+    if (wx < cl->x - 1.5f || wy < cl->y - 1.5f || wx > cl->x + cl->w + 1.5f || wy > cl->y + cl->h + 1.5f) {
+        return 0.0f;
+    }
+    float lx = 0.0f, ly = 0.0f;
+    gr_mat_apply(cl->inv_xform, wx, wy, &lx, &ly);
+    if (cl->path_kind == GR_CLIP_PATH_INSET) {
+        if (cl->local_w <= 0.0f || cl->local_h <= 0.0f) { return 0.0f; }
+        float d = gr_sd_round_box8_local(
+            lx - cl->local_x, ly - cl->local_y, cl->local_w, cl->local_h, &cl->radii
+        );
+        return gr_clampf(0.5f - d * cl->px_scale, 0.0f, 1.0f);
+    }
+    if (cl->path_kind == GR_CLIP_PATH_CIRCLE) {
+        if (cl->local_w <= 0.0f) { return 0.0f; }
+        float dx = lx - cl->local_x;
+        float dy = ly - cl->local_y;
+        float d = gr_sqrtf(dx * dx + dy * dy) - cl->local_w;
+        return gr_clampf(0.5f - d * cl->px_scale, 0.0f, 1.0f);
+    }
+    if (cl->path_kind == GR_CLIP_PATH_ELLIPSE) {
+        if (cl->local_w <= 0.0f || cl->local_h <= 0.0f) { return 0.0f; }
+        float dx = gr_fabsf(lx - cl->local_x);
+        float dy = gr_fabsf(ly - cl->local_y);
+        float d = gr_sd_ellipse_quadrant(dx, dy, cl->local_w, cl->local_h);
+        return gr_clampf(0.5f - d * cl->px_scale, 0.0f, 1.0f);
+    }
+    if (cl->path_kind == GR_CLIP_PATH_POLYGON) {
+        uint32_t n = cl->poly_count;
+        size_t off = (size_t)cl->poly_text_start;
+        size_t need = (size_t)n * 8u;
+        if (!slot->text_buf || n < 3u || n > (uint32_t)GR_MAX_CLIP_POLYGON_VERTS
+            || off > slot->text_len || need > slot->text_len - off)
+        {
+            return 0.0f;
+        }
+        float vx[GR_MAX_CLIP_POLYGON_VERTS];
+        float vy[GR_MAX_CLIP_POLYGON_VERTS];
+        const uint8_t *pb = slot->text_buf + off;
+        for (uint32_t k = 0; k < n; k++) {
+            vx[k] = gr_read_f32_le(pb + (size_t)k * 8u);
+            vy[k] = gr_read_f32_le(pb + (size_t)k * 8u + 4u);
+        }
+        float min_d2 = 1e30f;
+        int winding = 0;
+        for (uint32_t i = 0; i < n; i++) {
+            uint32_t j = (i + 1u < n) ? (i + 1u) : 0u;
+            float ax = vx[i], ay = vy[i];
+            float bx = vx[j], by = vy[j];
+            float ex = bx - ax, ey = by - ay;
+            float elen2 = ex * ex + ey * ey;
+            float t = (elen2 > 1e-12f)
+                ? gr_clampf(((lx - ax) * ex + (ly - ay) * ey) / elen2, 0.0f, 1.0f)
+                : 0.0f;
+            float dx = lx - (ax + ex * t);
+            float dy = ly - (ay + ey * t);
+            float d2 = dx * dx + dy * dy;
+            if (d2 < min_d2) { min_d2 = d2; }
+            if (ay <= ly) {
+                if (by > ly) {
+                    float cross = ex * (ly - ay) - (lx - ax) * ey;
+                    if (cross > 0.0f) { winding++; }
+                }
+            } else {
+                if (by <= ly) {
+                    float cross = ex * (ly - ay) - (lx - ax) * ey;
+                    if (cross < 0.0f) { winding--; }
+                }
+            }
+        }
+        float dlx_x = cl->inv_xform.a * inv_sx;
+        float dly_x = cl->inv_xform.b * inv_sx;
+        float dlx_y = cl->inv_xform.c * inv_sy;
+        float dly_y = cl->inv_xform.d * inv_sy;
+        float step_r2 = (dlx_x * dlx_x + dly_x * dly_x) + (dlx_y * dlx_y + dly_y * dly_y);
+        if (min_d2 > step_r2) {
+            int inside = (cl->fill_rule == GR_CLIP_FILL_EVENODD) ? ((winding & 1) != 0) : (winding != 0);
+            return inside ? 1.0f : 0.0f;
+        }
+        // 4x4 subpixel supersampling in the 1px boundary band for exact AA on both
+        // evenodd holes, nonzero self-intersections, and acute vertices.
+        static const float kSub[4] = { -0.375f, -0.125f, 0.125f, 0.375f };
+        int hits = 0;
+        for (int sy = 0; sy < 4; sy++) {
+            float oy = kSub[sy];
+            for (int sx = 0; sx < 4; sx++) {
+                float ox = kSub[sx];
+                float slx = lx + dlx_x * ox + dlx_y * oy;
+                float sly = ly + dly_x * ox + dly_y * oy;
+                hits += gr_polygon_point_inside(vx, vy, n, cl->fill_rule, slx, sly);
+            }
+        }
+        return (float)hits * (1.0f / 16.0f);
+    }
+    return 0.0f;
+}
+
+static float gr_soft_clip_cov(
+    const GrWindowSlot *slot,
+    float               wx,
+    float               wy,
+    float               inv_sx,
+    float               inv_sy,
+    const GrClipEntry  *clips,
+    int                 depth
+) {
     float cov = 1.0f;
     for (int i = 0; i < depth; i++) {
         const GrClipEntry *cl = &clips[i];
-        if (!cl->has_radius) {
+        if (cl->path_kind != 0u) {
+            float c = gr_clip_path_cov(slot, wx, wy, inv_sx, inv_sy, cl);
+            if (c <= 0.0f) { return 0.0f; }
+            cov *= c;
+        } else if (!cl->has_radius) {
             if (wx < cl->x || wy < cl->y || wx >= cl->x + cl->w || wy >= cl->y + cl->h) {
                 return 0.0f;
             }
@@ -2555,7 +2991,7 @@ static void gr_soft_raster_cmd(
             float wy = buf->origin_y + ((float)py + 0.5f) * inv_sy;
             for (int px = px0; px < px1; px++) {
                 float wx = buf->origin_x + ((float)px + 0.5f) * inv_sx;
-                float ccov = gr_soft_clip_cov(wx, wy, clips, clip_depth);
+                float ccov = gr_soft_clip_cov(slot, wx, wy, inv_sx, inv_sy, clips, clip_depth);
                 if (ccov <= 0.0f) { continue; }
                 float lx, ly;
                 gr_mat_apply(inv_m, wx, wy, &lx, &ly);
@@ -2590,7 +3026,7 @@ static void gr_soft_raster_cmd(
             float wy = buf->origin_y + ((float)py + 0.5f) * inv_sy;
             for (int px = px0; px < px1; px++) {
                 float wx = buf->origin_x + ((float)px + 0.5f) * inv_sx;
-                float ccov = gr_soft_clip_cov(wx, wy, clips, clip_depth);
+                float ccov = gr_soft_clip_cov(slot, wx, wy, inv_sx, inv_sy, clips, clip_depth);
                 if (ccov <= 0.0f) { continue; }
                 float lx, ly;
                 gr_mat_apply(inv_m, wx, wy, &lx, &ly);
@@ -2631,7 +3067,7 @@ static void gr_soft_raster_cmd(
             float wy = buf->origin_y + ((float)py + 0.5f) * inv_sy;
             for (int px = px0; px < px1; px++) {
                 float wx = buf->origin_x + ((float)px + 0.5f) * inv_sx;
-                float ccov = gr_soft_clip_cov(wx, wy, clips, clip_depth);
+                float ccov = gr_soft_clip_cov(slot, wx, wy, inv_sx, inv_sy, clips, clip_depth);
                 if (ccov <= 0.0f) { continue; }
                 float t = (vlen2 > 1e-6f) ? gr_clampf(((wx - x0) * vx + (wy - y0) * vy) / vlen2, 0.0f, 1.0f) : 0.0f;
                 float dx = wx - (x0 + vx * t);
@@ -2681,7 +3117,7 @@ static void gr_soft_raster_cmd(
             float wy = buf->origin_y + ((float)py + 0.5f) * inv_sy;
             for (int px = px0; px < px1; px++) {
                 float wx = buf->origin_x + ((float)px + 0.5f) * inv_sx;
-                float ccov = gr_soft_clip_cov(wx, wy, clips, clip_depth);
+                float ccov = gr_soft_clip_cov(slot, wx, wy, inv_sx, inv_sy, clips, clip_depth);
                 if (ccov <= 0.0f) { continue; }
                 float lx, ly;
                 gr_mat_apply(inv_m, wx, wy, &lx, &ly);
@@ -2774,7 +3210,7 @@ static void gr_soft_raster_cmd(
             float wy = buf->origin_y + ((float)py + 0.5f) * inv_sy;
             for (int px = px0; px < px1; px++) {
                 float wx = buf->origin_x + ((float)px + 0.5f) * inv_sx;
-                float ccov = gr_soft_clip_cov(wx, wy, clips, clip_depth);
+                float ccov = gr_soft_clip_cov(slot, wx, wy, inv_sx, inv_sy, clips, clip_depth);
                 if (ccov <= 0.0f) { continue; }
                 float lx, ly;
                 gr_mat_apply(inv_m, wx, wy, &lx, &ly);
@@ -2851,7 +3287,7 @@ static void gr_soft_raster_cmd(
             float wy = buf->origin_y + ((float)py + 0.5f) * inv_sy;
             for (int px = px0; px < px1; px++) {
                 float wx = buf->origin_x + ((float)px + 0.5f) * inv_sx;
-                float ccov = gr_soft_clip_cov(wx, wy, clips, clip_depth);
+                float ccov = gr_soft_clip_cov(slot, wx, wy, inv_sx, inv_sy, clips, clip_depth);
                 if (ccov <= 0.0f) { continue; }
                 float lx, ly;
                 gr_mat_apply(inv_m, wx, wy, &lx, &ly);
@@ -3370,6 +3806,13 @@ static uint64_t gr_hash_cmd_range(
     h = gr_fnv1a_i32(h, clip_depth);
     for (int i = 0; i < clip_depth; i++) {
         h = gr_fnv1a_bytes(h, &clips[i], sizeof(clips[i]));
+        if (clips[i].path_kind == GR_CLIP_PATH_POLYGON && clips[i].poly_count >= 3u) {
+            size_t off = (size_t)clips[i].poly_text_start;
+            size_t len = (size_t)clips[i].poly_count * 8u;
+            if (slot->text_buf && off <= slot->text_len && len <= slot->text_len - off) {
+                h = gr_fnv1a_bytes(h, slot->text_buf + off, len);
+            }
+        }
     }
     for (size_t i = start_idx; i < end_idx; i++) {
         const GrDisplayCmd *c = &slot->cmds[i];
@@ -3454,6 +3897,258 @@ static void draw_rotated_cmd_cached(
     if (rid_valid(tex)) {
         g_gfx.api.Rdraw_image(painter, tex, ox, oy, aw, ah, 1.0f, 1.0f, 1.0f, 1.0f);
     }
+}
+
+// ============================================================================
+// W3C Compositing & Blending Level 1 (Separable + Non-Separable HSL Modes)
+// ============================================================================
+
+static int gr_decode_blend_mode(float p1, int *out_mode) {
+    if (!gr_is_finite(p1)) {
+        return 0;
+    }
+    int bm = (int)(p1 + 0.5f);
+    if (bm < GR_BLEND_NORMAL || bm > GR_BLEND_LUMINOSITY || gr_fabsf(p1 - (float)bm) > 0.01f) {
+        return 0;
+    }
+    *out_mode = bm;
+    return 1;
+}
+
+static float gr_blend_channel_sep(int mode, float cb, float cs) {
+    switch (mode) {
+        case GR_BLEND_NORMAL:
+            return cs;
+        case GR_BLEND_MULTIPLY:
+            return cb * cs;
+        case GR_BLEND_SCREEN:
+            return cb + cs - cb * cs;
+        case GR_BLEND_OVERLAY:
+            return (cb <= 0.5f) ? (2.0f * cb * cs) : (1.0f - 2.0f * (1.0f - cb) * (1.0f - cs));
+        case GR_BLEND_DARKEN:
+            return gr_minf(cb, cs);
+        case GR_BLEND_LIGHTEN:
+            return gr_maxf(cb, cs);
+        case GR_BLEND_COLOR_DODGE:
+            if (cb <= 0.0f) { return 0.0f; }
+            if (cs >= 1.0f - 1e-6f) { return 1.0f; }
+            return gr_minf(1.0f, cb / (1.0f - cs));
+        case GR_BLEND_COLOR_BURN:
+            if (cb >= 1.0f) { return 1.0f; }
+            if (cs <= 1e-6f) { return 0.0f; }
+            return 1.0f - gr_minf(1.0f, (1.0f - cb) / cs);
+        case GR_BLEND_HARD_LIGHT:
+            return (cs <= 0.5f) ? (2.0f * cb * cs) : (1.0f - 2.0f * (1.0f - cb) * (1.0f - cs));
+        case GR_BLEND_SOFT_LIGHT:
+            if (cs <= 0.5f) {
+                return cb - (1.0f - 2.0f * cs) * cb * (1.0f - cb);
+            } else {
+                float d = (cb <= 0.25f)
+                    ? (((16.0f * cb - 12.0f) * cb + 4.0f) * cb)
+                    : gr_sqrtf(cb);
+                return cb + (2.0f * cs - 1.0f) * (d - cb);
+            }
+        case GR_BLEND_DIFFERENCE:
+            return gr_fabsf(cb - cs);
+        case GR_BLEND_EXCLUSION:
+            return cb + cs - 2.0f * cb * cs;
+        default:
+            return cs;
+    }
+}
+
+static float gr_blend_lum(const float c[3]) {
+    return 0.3f * c[0] + 0.59f * c[1] + 0.11f * c[2];
+}
+
+static float gr_blend_sat(const float c[3]) {
+    return gr_maxf(c[0], gr_maxf(c[1], c[2])) - gr_minf(c[0], gr_minf(c[1], c[2]));
+}
+
+static void gr_blend_clip_color(float c[3]) {
+    float l = gr_blend_lum(c);
+    float n = gr_minf(c[0], gr_minf(c[1], c[2]));
+    float x = gr_maxf(c[0], gr_maxf(c[1], c[2]));
+    if (n < 0.0f) {
+        float denom = l - n;
+        if (denom > 1e-6f) {
+            float k = l / denom;
+            for (int i = 0; i < 3; i++) {
+                c[i] = l + (c[i] - l) * k;
+            }
+        }
+    }
+    if (x > 1.0f) {
+        float denom = x - l;
+        if (denom > 1e-6f) {
+            float k = (1.0f - l) / denom;
+            for (int i = 0; i < 3; i++) {
+                c[i] = l + (c[i] - l) * k;
+            }
+        }
+    }
+    for (int i = 0; i < 3; i++) {
+        c[i] = gr_clampf(c[i], 0.0f, 1.0f);
+    }
+}
+
+static void gr_blend_set_lum(float c[3], float l) {
+    float d = l - gr_blend_lum(c);
+    c[0] += d;
+    c[1] += d;
+    c[2] += d;
+    gr_blend_clip_color(c);
+}
+
+static void gr_blend_set_sat(float c[3], float s) {
+    int i_min = 0, i_mid = 1, i_max = 2;
+    if (c[i_min] > c[i_mid]) { int t = i_min; i_min = i_mid; i_mid = t; }
+    if (c[i_mid] > c[i_max]) { int t = i_mid; i_mid = i_max; i_max = t; }
+    if (c[i_min] > c[i_mid]) { int t = i_min; i_min = i_mid; i_mid = t; }
+    float span = c[i_max] - c[i_min];
+    if (span > 1e-6f) {
+        c[i_mid] = ((c[i_mid] - c[i_min]) * s) / span;
+        c[i_max] = s;
+    } else {
+        c[i_mid] = 0.0f;
+        c[i_max] = 0.0f;
+    }
+    c[i_min] = 0.0f;
+}
+
+static void gr_blend_rgb_w3c(int mode, const float cb[3], const float cs[3], float out[3]) {
+    if (mode < GR_BLEND_HUE) {
+        out[0] = gr_clampf(gr_blend_channel_sep(mode, cb[0], cs[0]), 0.0f, 1.0f);
+        out[1] = gr_clampf(gr_blend_channel_sep(mode, cb[1], cs[1]), 0.0f, 1.0f);
+        out[2] = gr_clampf(gr_blend_channel_sep(mode, cb[2], cs[2]), 0.0f, 1.0f);
+        return;
+    }
+    if (mode == GR_BLEND_HUE) {
+        out[0] = cs[0]; out[1] = cs[1]; out[2] = cs[2];
+        gr_blend_set_sat(out, gr_blend_sat(cb));
+        gr_blend_set_lum(out, gr_blend_lum(cb));
+    } else if (mode == GR_BLEND_SATURATION) {
+        out[0] = cb[0]; out[1] = cb[1]; out[2] = cb[2];
+        gr_blend_set_sat(out, gr_blend_sat(cs));
+        gr_blend_set_lum(out, gr_blend_lum(cb));
+    } else if (mode == GR_BLEND_COLOR) {
+        out[0] = cs[0]; out[1] = cs[1]; out[2] = cs[2];
+        gr_blend_set_lum(out, gr_blend_lum(cb));
+    } else {
+        // GR_BLEND_LUMINOSITY
+        out[0] = cb[0]; out[1] = cb[1]; out[2] = cb[2];
+        gr_blend_set_lum(out, gr_blend_lum(cs));
+    }
+}
+
+static void gr_soft_apply_layer_radii_mask(
+    GrSoftBuf          *buf,
+    const GrDisplayCmd *lc,
+    const GrRadii8     *radii,
+    GrMat2D             xform
+) {
+    if (gr_radii8_max(radii) <= 0.25f) {
+        return;
+    }
+    GrMat2D inv_m;
+    if (!gr_mat_invert(xform, &inv_m)) {
+        return;
+    }
+    float inv_sx = (buf->scale_x > 0.0f) ? (1.0f / buf->scale_x) : 1.0f;
+    float inv_sy = (buf->scale_y > 0.0f) ? (1.0f / buf->scale_y) : 1.0f;
+    float px_sc = gr_minf(buf->scale_x, buf->scale_y);
+    for (int py = 0; py < buf->h; py++) {
+        float wy = buf->origin_y + ((float)py + 0.5f) * inv_sy;
+        for (int px = 0; px < buf->w; px++) {
+            float *p = buf->rgba + ((size_t)py * (size_t)buf->w + (size_t)px) * 4u;
+            if (p[3] <= 1e-5f) { continue; }
+            float wx = buf->origin_x + ((float)px + 0.5f) * inv_sx;
+            float lx = 0.0f, ly = 0.0f;
+            gr_mat_apply(inv_m, wx, wy, &lx, &ly);
+            float d = gr_sd_round_box8_local(lx - lc->x, ly - lc->y, lc->w, lc->h, radii);
+            float cov = gr_clampf(0.5f - d * px_sc, 0.0f, 1.0f);
+            p[0] *= cov;
+            p[1] *= cov;
+            p[2] *= cov;
+            p[3] *= cov;
+        }
+    }
+}
+
+static void gr_soft_composite_blend(
+    GrSoftBuf       *dst,
+    const GrSoftBuf *src,
+    int              blend_mode,
+    float            opacity
+) {
+    size_t npix = (size_t)dst->w * (size_t)dst->h;
+    for (size_t pi = 0; pi < npix; pi++) {
+        const float *sp = src->rgba + pi * 4u;
+        float sa_raw = gr_clampf(sp[3], 0.0f, 1.0f);
+        float sa = sa_raw * opacity;
+        if (sa <= 1e-5f) { continue; }
+        float inv_sa = 1.0f / sa_raw;
+        float cs[3] = {
+            gr_clampf(sp[0] * inv_sa, 0.0f, 1.0f),
+            gr_clampf(sp[1] * inv_sa, 0.0f, 1.0f),
+            gr_clampf(sp[2] * inv_sa, 0.0f, 1.0f)
+        };
+        float *dp = dst->rgba + pi * 4u;
+        float ab = gr_clampf(dp[3], 0.0f, 1.0f);
+        float ceff[3] = { cs[0], cs[1], cs[2] };
+        if (ab > 1e-5f) {
+            float inv_ab = 1.0f / ab;
+            float cb[3] = {
+                gr_clampf(dp[0] * inv_ab, 0.0f, 1.0f),
+                gr_clampf(dp[1] * inv_ab, 0.0f, 1.0f),
+                gr_clampf(dp[2] * inv_ab, 0.0f, 1.0f)
+            };
+            float bl[3];
+            gr_blend_rgb_w3c(blend_mode, cb, cs, bl);
+            float inv_ab_w = 1.0f - ab;
+            ceff[0] = inv_ab_w * cs[0] + ab * bl[0];
+            ceff[1] = inv_ab_w * cs[1] + ab * bl[1];
+            ceff[2] = inv_ab_w * cs[2] + ab * bl[2];
+        }
+        float inv_s = 1.0f - sa;
+        dp[0] = ceff[0] * sa + dp[0] * inv_s;
+        dp[1] = ceff[1] * sa + dp[1] * inv_s;
+        dp[2] = ceff[2] * sa + dp[2] * inv_s;
+        dp[3] = sa + ab * inv_s;
+    }
+}
+
+// Finds matching CMD_POP_CLIP for clip push at `push_idx` (returns slot->cmd_count if unclosed).
+static size_t gr_find_matching_pop_clip(const GrWindowSlot *slot, size_t push_idx) {
+    int depth = 1;
+    for (size_t i = push_idx + 1u; i < slot->cmd_count; i++) {
+        uint32_t k = slot->cmds[i].kind;
+        if (k == GR_CMD_PUSH_CLIP || k == GR_CMD_PUSH_CLIP_PATH) {
+            depth++;
+        } else if (k == GR_CMD_POP_CLIP) {
+            depth--;
+            if (depth == 0) {
+                return i;
+            }
+        }
+    }
+    return slot->cmd_count;
+}
+
+// Finds matching CMD_MASK_CONTENT_SPLIT at nesting depth 0 within [push_idx + 1, pop_idx).
+static size_t gr_find_mask_split(const GrWindowSlot *slot, size_t push_idx, size_t pop_idx) {
+    int depth = 0;
+    for (size_t i = push_idx + 1u; i < pop_idx; i++) {
+        uint32_t k = slot->cmds[i].kind;
+        if (k == GR_CMD_PUSH_LAYER) {
+            depth++;
+        } else if (k == GR_CMD_POP_LAYER) {
+            if (depth > 0) { depth--; }
+        } else if (k == GR_CMD_MASK_CONTENT_SPLIT && depth == 0) {
+            return i;
+        }
+    }
+    return pop_idx;
 }
 
 // Finds matching CMD_POP_LAYER for push at `push_idx` (returns slot->cmd_count if unclosed).
@@ -3542,6 +4237,7 @@ static void gr_soft_raster_layer_range(
                         ok_clip = gr_is_finite(nx) && gr_is_finite(ny) && gr_is_finite(nw) && gr_is_finite(nh);
                     }
                     if (ok_clip) {
+                        memset(&cstack[cdepth], 0, sizeof(cstack[cdepth]));
                         cstack[cdepth].x = nx;
                         cstack[cdepth].y = ny;
                         cstack[cdepth].w = nw;
@@ -3558,6 +4254,21 @@ static void gr_soft_raster_layer_range(
             } else {
                 cover++;
             }
+        } else if (c->kind == GR_CMD_PUSH_CLIP_PATH) {
+            if (cdepth < GR_MAX_CLIP_DEPTH) {
+                GrClipEntry pe;
+                if (gr_decode_clip_path(slot, c, cur_xform, &pe)) {
+                    cstack[cdepth++] = pe;
+                } else {
+                    // Fail-closed: push a zero-area clip so malformed clip-paths never leak content.
+                    memset(&cstack[cdepth], 0, sizeof(cstack[cdepth]));
+                    cdepth++;
+                }
+            } else {
+                cover++;
+            }
+        } else if (c->kind == GR_CMD_MASK_CONTENT_SPLIT) {
+            continue;
         } else if (c->kind == GR_CMD_POP_CLIP) {
             if (cover > 0) {
                 cover--;
@@ -3590,7 +4301,7 @@ static void gr_soft_raster_layer_range(
                             float wy = dst->origin_y + ((float)py + 0.5f) * inv_sy;
                             for (int px = px0; px < px1; px++) {
                                 float wx = dst->origin_x + ((float)px + 0.5f) * inv_sx;
-                                float ccov = gr_soft_clip_cov(wx, wy, cstack, cdepth);
+                                float ccov = gr_soft_clip_cov(slot, wx, wy, inv_sx, inv_sy, cstack, cdepth);
                                 if (ccov <= 0.0f) { continue; }
                                 float lx, ly;
                                 gr_mat_apply(inv_m, wx, wy, &lx, &ly);
@@ -3608,13 +4319,73 @@ static void gr_soft_raster_layer_range(
             }
             size_t pop_i = gr_find_matching_pop_layer(slot, i);
             float op = gr_is_finite(c->p0) ? gr_clampf(c->p0, 0.0f, 1.0f) : 1.0f;
-            if (op > 0.001f && pop_i > i + 1u) {
+            size_t sub_end = (pop_i < end_idx) ? pop_i : end_idx;
+            if (lmode == GR_LAYER_MODE_ALPHA_MASK) {
+                size_t split_i = gr_find_mask_split(slot, i, sub_end);
+                if (op > 0.001f && split_i < sub_end && split_i > i + 1u && sub_end > split_i + 1u) {
+                    size_t nfloats = (size_t)dst->w * (size_t)dst->h * 4u;
+                    float *src_rgba = (float *)calloc(nfloats, sizeof(float));
+                    float *msk_rgba = (float *)calloc(nfloats, sizeof(float));
+                    if (src_rgba && msk_rgba) {
+                        GrSoftBuf sbuf = *dst;
+                        sbuf.rgba = src_rgba;
+                        GrSoftBuf mbuf = *dst;
+                        mbuf.rgba = msk_rgba;
+                        gr_soft_raster_layer_range(
+                            &sbuf, slot, i + 1u, split_i, cur_xform, cstack, cdepth, nesting_depth + 1
+                        );
+                        gr_soft_raster_layer_range(
+                            &mbuf, slot, split_i + 1u, sub_end, cur_xform, cstack, cdepth, nesting_depth + 1
+                        );
+                        GrRadii8 sub_r;
+                        size_t sub_off = 0u;
+                        if (gr_extract_layer_radii8(slot, c, c->w, c->h, &sub_r, &sub_off)) {
+                            gr_soft_apply_layer_radii_mask(&sbuf, c, &sub_r, cur_xform);
+                        }
+                        size_t npix = (size_t)dst->w * (size_t)dst->h;
+                        for (size_t pi = 0; pi < npix; pi++) {
+                            float ma = gr_clampf(msk_rgba[pi * 4u + 3u], 0.0f, 1.0f) * op;
+                            if (ma <= 1e-5f) { continue; }
+                            const float *sp = src_rgba + pi * 4u;
+                            float sa = sp[3] * ma;
+                            if (sa <= 1e-5f) { continue; }
+                            float *dp = dst->rgba + pi * 4u;
+                            float inv_a = 1.0f - sa;
+                            dp[0] = sp[0] * ma + dp[0] * inv_a;
+                            dp[1] = sp[1] * ma + dp[1] * inv_a;
+                            dp[2] = sp[2] * ma + dp[2] * inv_a;
+                            dp[3] = sa + dp[3] * inv_a;
+                        }
+                    }
+                    free(src_rgba);
+                    free(msk_rgba);
+                }
+            } else if (lmode == GR_LAYER_MODE_BLEND) {
+                int bm = GR_BLEND_NORMAL;
+                if (op > 0.001f && sub_end > i + 1u && gr_decode_blend_mode(c->p1, &bm)) {
+                    size_t nfloats = (size_t)dst->w * (size_t)dst->h * 4u;
+                    float *sub_rgba = (float *)calloc(nfloats, sizeof(float));
+                    if (sub_rgba) {
+                        GrSoftBuf sub = *dst;
+                        sub.rgba = sub_rgba;
+                        gr_soft_raster_layer_range(
+                            &sub, slot, i + 1u, sub_end, cur_xform, cstack, cdepth, nesting_depth + 1
+                        );
+                        GrRadii8 sub_r;
+                        size_t sub_off = 0u;
+                        if (gr_extract_layer_radii8(slot, c, c->w, c->h, &sub_r, &sub_off)) {
+                            gr_soft_apply_layer_radii_mask(&sub, c, &sub_r, cur_xform);
+                        }
+                        gr_soft_composite_blend(dst, &sub, bm, op);
+                        free(sub_rgba);
+                    }
+                }
+            } else if (op > 0.001f && pop_i > i + 1u) {
                 size_t nfloats = (size_t)dst->w * (size_t)dst->h * 4u;
                 float *sub_rgba = (float *)calloc(nfloats, sizeof(float));
                 if (sub_rgba) {
                     GrSoftBuf sub = *dst;
                     sub.rgba = sub_rgba;
-                    size_t sub_end = (pop_i < end_idx) ? pop_i : end_idx;
                     gr_soft_raster_layer_range(
                         &sub, slot, i + 1u, sub_end, cur_xform, cstack, cdepth, nesting_depth + 1
                     );
@@ -3656,7 +4427,7 @@ static void gr_soft_raster_layer_range(
                     free(sub_rgba);
                 }
             }
-            i = (pop_i < end_idx) ? pop_i : end_idx;
+            i = sub_end;
         } else if (c->kind == GR_CMD_POP_LAYER) {
             if (backdrop_depth > 0) {
                 backdrop_depth--;
@@ -3788,7 +4559,7 @@ static int execute_backdrop_layer(
             for (int cx = 0; cx < crop_w; cx++) {
                 float wx = sbuf.origin_x + ((float)cx + 0.5f) * inv_sx;
                 float *dp = fbuf + ((size_t)cy * (size_t)crop_w + (size_t)cx) * 4u;
-                float ccov = gr_soft_clip_cov(wx, wy, clips, clip_depth);
+                float ccov = gr_soft_clip_cov(slot, wx, wy, inv_sx, inv_sy, clips, clip_depth);
                 if (ccov <= 0.0f) {
                     dp[0] = dp[1] = dp[2] = dp[3] = 0.0f;
                     continue;
@@ -3816,6 +4587,320 @@ static int execute_backdrop_layer(
     }
     g_gfx.api.Rdraw_image(painter, tex, vx0, vy0, vw, vh, 1.0f, 1.0f, 1.0f, opacity);
     return 1;
+}
+
+static int gr_intersect_visible_bounds(
+    const GrWindowSlot *slot,
+    const GrClipEntry  *clips,
+    int                 clip_depth,
+    float               ax0,
+    float               ay0,
+    float               ax1,
+    float               ay1,
+    float              *out_x,
+    float              *out_y,
+    float              *out_w,
+    float              *out_h
+) {
+    float vx0 = ax0, vy0 = ay0, vx1 = ax1, vy1 = ay1;
+    for (int i = 0; i < clip_depth; i++) {
+        vx0 = gr_maxf(vx0, clips[i].x);
+        vy0 = gr_maxf(vy0, clips[i].y);
+        vx1 = gr_minf(vx1, clips[i].x + clips[i].w);
+        vy1 = gr_minf(vy1, clips[i].y + clips[i].h);
+    }
+    if (slot->last_canvas_w > 0.0f && slot->last_canvas_h > 0.0f) {
+        vx0 = gr_maxf(vx0, 0.0f);
+        vy0 = gr_maxf(vy0, 0.0f);
+        vx1 = gr_minf(vx1, slot->last_canvas_w);
+        vy1 = gr_minf(vy1, slot->last_canvas_h);
+    }
+    float vw = vx1 - vx0;
+    float vh = vy1 - vy0;
+    if (!gr_is_finite(vx0) || !gr_is_finite(vy0) || !gr_is_finite(vw) || !gr_is_finite(vh)
+        || vw <= 0.0f || vh <= 0.0f)
+    {
+        return 0;
+    }
+    *out_x = vx0;
+    *out_y = vy0;
+    *out_w = vw;
+    *out_h = vh;
+    return 1;
+}
+
+static void execute_blend_layer(
+    GrRPainter         *painter,
+    const GrWindowSlot *slot,
+    size_t              push_idx,
+    size_t              pop_idx,
+    const GrDisplayCmd *lc,
+    const GrRadii8     *radii,
+    GrMat2D             xform,
+    const GrClipEntry  *clips,
+    int                 clip_depth
+) {
+    float opacity = gr_clampf(lc->p0, 0.0f, 1.0f);
+    int blend_mode = GR_BLEND_NORMAL;
+    if (opacity <= 0.001f || pop_idx <= push_idx + 1u || !gr_decode_blend_mode(lc->p1, &blend_mode)) {
+        return;
+    }
+    float ax0, ay0, ax1, ay1;
+    gr_mat_transform_aabb(xform, lc->x, lc->y, lc->w, lc->h, &ax0, &ay0, &ax1, &ay1);
+    float vx0 = 0.0f, vy0 = 0.0f, vw = 0.0f, vh = 0.0f;
+    if (!gr_intersect_visible_bounds(slot, clips, clip_depth, ax0, ay0, ax1, ay1, &vx0, &vy0, &vw, &vh)) {
+        return;
+    }
+
+    uint64_t key = gr_hash_cmd_range(slot, 0u, pop_idx, xform, clips, clip_depth);
+    key = gr_fnv1a_u32(key, slot->clear_rgba);
+    key = gr_fnv1a_i32(key, gr_q_halfpx(vx0));
+    key = gr_fnv1a_i32(key, gr_q_halfpx(vy0));
+    key = gr_fnv1a_i32(key, gr_q_halfpx(vw));
+    key = gr_fnv1a_i32(key, gr_q_halfpx(vh));
+    key = gr_fnv1a_i32(key, 0x424C4E44);
+
+    GrRid tex = gr_layer_cache_find(key);
+    if (!rid_valid(tex)) {
+        int out_w = 2, out_h = 2;
+        float sc = 1.0f;
+        gr_calc_bounded_dims(vw, vh, GR_LAYER_MAX_DIM, GR_LAYER_MAX_PIXELS, 2, &out_w, &out_h, &sc);
+        (void)sc;
+        size_t npix = (size_t)out_w * (size_t)out_h;
+        float *bg_rgba = (float *)malloc(npix * 4u * sizeof(float));
+        float *src_rgba = (float *)calloc(npix * 4u, sizeof(float));
+        if (bg_rgba && src_rgba) {
+            float cr, cg, cb, ca;
+            unpack_rgba(slot->clear_rgba, &cr, &cg, &cb, &ca);
+            float pcr = cr * ca, pcg = cg * ca, pcb = cb * ca;
+            for (size_t pi = 0; pi < npix; pi++) {
+                float *p = bg_rgba + pi * 4u;
+                p[0] = pcr; p[1] = pcg; p[2] = pcb; p[3] = ca;
+            }
+            GrSoftBuf bbuf;
+            bbuf.rgba = bg_rgba;
+            bbuf.w = out_w;
+            bbuf.h = out_h;
+            bbuf.origin_x = vx0;
+            bbuf.origin_y = vy0;
+            bbuf.scale_x = (float)out_w / vw;
+            bbuf.scale_y = (float)out_h / vh;
+
+            GrSoftBuf sbuf = bbuf;
+            sbuf.rgba = src_rgba;
+
+            if (push_idx > 0u) {
+                gr_soft_raster_layer_range(
+                    &bbuf, slot, 0u, push_idx, gr_mat_identity(), NULL, 0, 0
+                );
+            }
+            gr_soft_raster_layer_range(
+                &sbuf, slot, push_idx + 1u, pop_idx, xform, clips, clip_depth, 0
+            );
+            gr_soft_apply_layer_radii_mask(&sbuf, lc, radii, xform);
+
+            // Rewrite src_rgba in-place as premultiplied (C_eff * sa, sa) so hardware
+            // SRC_OVER over the framebuffer produces the exact W3C §5.1 blend result
+            // without touching pixels outside the source coverage.
+            for (size_t pi = 0; pi < npix; pi++) {
+                float *sp = src_rgba + pi * 4u;
+                float sa_raw = gr_clampf(sp[3], 0.0f, 1.0f);
+                float sa = sa_raw * opacity;
+                if (sa <= 1e-5f) {
+                    sp[0] = sp[1] = sp[2] = sp[3] = 0.0f;
+                    continue;
+                }
+                float inv_sa = 1.0f / sa_raw;
+                float cs[3] = {
+                    gr_clampf(sp[0] * inv_sa, 0.0f, 1.0f),
+                    gr_clampf(sp[1] * inv_sa, 0.0f, 1.0f),
+                    gr_clampf(sp[2] * inv_sa, 0.0f, 1.0f)
+                };
+                const float *bp = bg_rgba + pi * 4u;
+                float ab = gr_clampf(bp[3], 0.0f, 1.0f);
+                float ceff[3] = { cs[0], cs[1], cs[2] };
+                if (ab > 1e-5f) {
+                    float inv_ab = 1.0f / ab;
+                    float cb_v[3] = {
+                        gr_clampf(bp[0] * inv_ab, 0.0f, 1.0f),
+                        gr_clampf(bp[1] * inv_ab, 0.0f, 1.0f),
+                        gr_clampf(bp[2] * inv_ab, 0.0f, 1.0f)
+                    };
+                    float bl[3];
+                    gr_blend_rgb_w3c(blend_mode, cb_v, cs, bl);
+                    float inv_ab_w = 1.0f - ab;
+                    ceff[0] = inv_ab_w * cs[0] + ab * bl[0];
+                    ceff[1] = inv_ab_w * cs[1] + ab * bl[1];
+                    ceff[2] = inv_ab_w * cs[2] + ab * bl[2];
+                }
+                sp[0] = ceff[0] * sa;
+                sp[1] = ceff[1] * sa;
+                sp[2] = ceff[2] * sa;
+                sp[3] = sa;
+            }
+            tex = gr_soft_upload_cached(&sbuf, key);
+        }
+        free(bg_rgba);
+        free(src_rgba);
+    }
+
+    if (rid_valid(tex)) {
+        g_gfx.api.Rdraw_image(painter, tex, vx0, vy0, vw, vh, 1.0f, 1.0f, 1.0f, 1.0f);
+    }
+}
+
+static void execute_alpha_mask_layer(
+    GrRPainter         *painter,
+    const GrWindowSlot *slot,
+    size_t              push_idx,
+    size_t              pop_idx,
+    const GrDisplayCmd *lc,
+    const GrRadii8     *radii,
+    GrMat2D             xform,
+    const GrClipEntry  *clips,
+    int                 clip_depth
+) {
+    float opacity = gr_clampf(lc->p0, 0.0f, 1.0f);
+    size_t split_idx = gr_find_mask_split(slot, push_idx, pop_idx);
+    if (opacity <= 0.001f || split_idx >= pop_idx || split_idx <= push_idx + 1u || pop_idx <= split_idx + 1u) {
+        return;
+    }
+    float ax0, ay0, ax1, ay1;
+    gr_mat_transform_aabb(xform, lc->x, lc->y, lc->w, lc->h, &ax0, &ay0, &ax1, &ay1);
+    float vx0 = 0.0f, vy0 = 0.0f, vw = 0.0f, vh = 0.0f;
+    if (!gr_intersect_visible_bounds(slot, clips, clip_depth, ax0, ay0, ax1, ay1, &vx0, &vy0, &vw, &vh)) {
+        return;
+    }
+
+    uint64_t key = gr_hash_cmd_range(slot, push_idx, pop_idx, xform, clips, clip_depth);
+    key = gr_fnv1a_i32(key, gr_q_halfpx(vx0));
+    key = gr_fnv1a_i32(key, gr_q_halfpx(vy0));
+    key = gr_fnv1a_i32(key, gr_q_halfpx(vw));
+    key = gr_fnv1a_i32(key, gr_q_halfpx(vh));
+    key = gr_fnv1a_i32(key, 0x414D534B);
+
+    GrRid tex = gr_layer_cache_find(key);
+    if (!rid_valid(tex)) {
+        int out_w = 2, out_h = 2;
+        float sc = 1.0f;
+        gr_calc_bounded_dims(vw, vh, GR_LAYER_MAX_DIM, GR_LAYER_MAX_PIXELS, 2, &out_w, &out_h, &sc);
+        (void)sc;
+        size_t npix = (size_t)out_w * (size_t)out_h;
+        float *src_rgba = (float *)calloc(npix * 4u, sizeof(float));
+        float *msk_rgba = (float *)calloc(npix * 4u, sizeof(float));
+        if (src_rgba && msk_rgba) {
+            GrSoftBuf sbuf;
+            sbuf.rgba = src_rgba;
+            sbuf.w = out_w;
+            sbuf.h = out_h;
+            sbuf.origin_x = vx0;
+            sbuf.origin_y = vy0;
+            sbuf.scale_x = (float)out_w / vw;
+            sbuf.scale_y = (float)out_h / vh;
+
+            GrSoftBuf mbuf = sbuf;
+            mbuf.rgba = msk_rgba;
+
+            gr_soft_raster_layer_range(
+                &sbuf, slot, push_idx + 1u, split_idx, xform, clips, clip_depth, 0
+            );
+            gr_soft_raster_layer_range(
+                &mbuf, slot, split_idx + 1u, pop_idx, xform, clips, clip_depth, 0
+            );
+            gr_soft_apply_layer_radii_mask(&sbuf, lc, radii, xform);
+
+            for (size_t pi = 0; pi < npix; pi++) {
+                float ma = gr_clampf(msk_rgba[pi * 4u + 3u], 0.0f, 1.0f);
+                float *sp = src_rgba + pi * 4u;
+                sp[0] *= ma;
+                sp[1] *= ma;
+                sp[2] *= ma;
+                sp[3] *= ma;
+            }
+            tex = gr_soft_upload_cached(&sbuf, key);
+        }
+        free(src_rgba);
+        free(msk_rgba);
+    }
+
+    if (rid_valid(tex)) {
+        g_gfx.api.Rdraw_image(painter, tex, vx0, vy0, vw, vh, 1.0f, 1.0f, 1.0f, opacity);
+    }
+}
+
+static size_t execute_clip_path_block(
+    GrRPainter         *painter,
+    const GrWindowSlot *slot,
+    size_t              push_idx,
+    GrMat2D             xform,
+    const GrClipEntry  *clips,
+    int                 clip_depth
+) {
+    size_t pop_idx = gr_find_matching_pop_clip(slot, push_idx);
+    size_t ret_idx = (pop_idx < slot->cmd_count) ? pop_idx : slot->cmd_count;
+    if (pop_idx <= push_idx + 1u || clip_depth >= GR_MAX_CLIP_DEPTH) {
+        return ret_idx;
+    }
+    GrClipEntry entry;
+    if (!gr_decode_clip_path(slot, &slot->cmds[push_idx], xform, &entry)) {
+        return ret_idx;
+    }
+    if (entry.w <= 0.0f || entry.h <= 0.0f) {
+        return ret_idx;
+    }
+    float vx0 = 0.0f, vy0 = 0.0f, vw = 0.0f, vh = 0.0f;
+    if (!gr_intersect_visible_bounds(
+        slot, clips, clip_depth,
+        entry.x - 1.0f, entry.y - 1.0f,
+        entry.x + entry.w + 1.0f, entry.y + entry.h + 1.0f,
+        &vx0, &vy0, &vw, &vh
+    )) {
+        return ret_idx;
+    }
+
+    GrClipEntry sub_clips[GR_MAX_CLIP_DEPTH];
+    for (int k = 0; k < clip_depth; k++) {
+        sub_clips[k] = clips[k];
+    }
+    sub_clips[clip_depth] = entry;
+    int sub_clip_depth = clip_depth + 1;
+
+    uint64_t key = gr_hash_cmd_range(slot, push_idx, pop_idx, xform, sub_clips, sub_clip_depth);
+    key = gr_fnv1a_i32(key, gr_q_halfpx(vx0));
+    key = gr_fnv1a_i32(key, gr_q_halfpx(vy0));
+    key = gr_fnv1a_i32(key, gr_q_halfpx(vw));
+    key = gr_fnv1a_i32(key, gr_q_halfpx(vh));
+    key = gr_fnv1a_i32(key, 0x434C5050);
+
+    GrRid tex = gr_layer_cache_find(key);
+    if (!rid_valid(tex)) {
+        int out_w = 2, out_h = 2;
+        float sc = 1.0f;
+        gr_calc_bounded_dims(vw, vh, GR_LAYER_MAX_DIM, GR_LAYER_MAX_PIXELS, 2, &out_w, &out_h, &sc);
+        (void)sc;
+        float *fbuf = (float *)calloc((size_t)out_w * (size_t)out_h * 4u, sizeof(float));
+        if (fbuf) {
+            GrSoftBuf sb;
+            sb.rgba = fbuf;
+            sb.w = out_w;
+            sb.h = out_h;
+            sb.origin_x = vx0;
+            sb.origin_y = vy0;
+            sb.scale_x = (float)out_w / vw;
+            sb.scale_y = (float)out_h / vh;
+
+            gr_soft_raster_layer_range(
+                &sb, slot, push_idx + 1u, pop_idx, xform, sub_clips, sub_clip_depth, 0
+            );
+            tex = gr_soft_upload_cached(&sb, key);
+            free(fbuf);
+        }
+    }
+
+    if (rid_valid(tex)) {
+        g_gfx.api.Rdraw_image(painter, tex, vx0, vy0, vw, vh, 1.0f, 1.0f, 1.0f, 1.0f);
+    }
+    return ret_idx;
 }
 
 static size_t execute_layer_block(
@@ -3863,6 +4948,16 @@ static size_t execute_layer_block(
             }
         }
         return push_idx; // Let children draw normally over the backdrop until POP_LAYER.
+    }
+
+    if (lmode == GR_LAYER_MODE_BLEND) {
+        execute_blend_layer(painter, slot, push_idx, pop_idx, lc, &radii, xform, clips, clip_depth);
+        return (pop_idx < slot->cmd_count) ? pop_idx : slot->cmd_count;
+    }
+
+    if (lmode == GR_LAYER_MODE_ALPHA_MASK) {
+        execute_alpha_mask_layer(painter, slot, push_idx, pop_idx, lc, &radii, xform, clips, clip_depth);
+        return (pop_idx < slot->cmd_count) ? pop_idx : slot->cmd_count;
     }
 
     float opacity = gr_clampf(lc->p0, 0.0f, 1.0f);
@@ -3999,7 +5094,7 @@ static size_t execute_layer_block(
             else if (tx_depth > 0) { tx_cur = tx_stack[--tx_depth]; }
             continue;
         }
-        if (tc->kind == GR_CMD_PUSH_CLIP) {
+        if (tc->kind == GR_CMD_PUSH_CLIP || tc->kind == GR_CMD_PUSH_CLIP_PATH) {
             if (tc_depth < GR_MAX_CLIP_DEPTH
                 && gr_is_finite(tc->x) && gr_is_finite(tc->y)
                 && gr_is_finite(tc->w) && gr_is_finite(tc->h))

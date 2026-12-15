@@ -9,23 +9,25 @@ namespace raven;
 import std;
 import binary;
 
-const CMD_RECT:           u32 = 1;
-const CMD_RECT_OUTLINE:   u32 = 2;
-const CMD_SHADOW:         u32 = 3;
-const CMD_LINE:           u32 = 4;
-const CMD_CIRCLE:         u32 = 5;
-const CMD_TEXT:           u32 = 6;
-const CMD_IMAGE:          u32 = 7;
-const CMD_GLASS:          u32 = 8;
-const CMD_PUSH_CLIP:      u32 = 9;
-const CMD_POP_CLIP:       u32 = 10;
-const CMD_PUSH_TRANSFORM: u32 = 11;
-const CMD_POP_TRANSFORM:  u32 = 12;
-const CMD_PUSH_LAYER:     u32 = 13;
-const CMD_POP_LAYER:      u32 = 14;
-const CMD_GRADIENT:       u32 = 15;
-const CMD_INSET_SHADOW:   u32 = 16;
-const CMD_IMAGE_SUBRECT:  u32 = 17;
+const CMD_RECT:               u32 = 1;
+const CMD_RECT_OUTLINE:       u32 = 2;
+const CMD_SHADOW:             u32 = 3;
+const CMD_LINE:               u32 = 4;
+const CMD_CIRCLE:             u32 = 5;
+const CMD_TEXT:               u32 = 6;
+const CMD_IMAGE:              u32 = 7;
+const CMD_GLASS:              u32 = 8;
+const CMD_PUSH_CLIP:          u32 = 9;
+const CMD_POP_CLIP:           u32 = 10;
+const CMD_PUSH_TRANSFORM:     u32 = 11;
+const CMD_POP_TRANSFORM:      u32 = 12;
+const CMD_PUSH_LAYER:         u32 = 13;
+const CMD_POP_LAYER:          u32 = 14;
+const CMD_GRADIENT:           u32 = 15;
+const CMD_INSET_SHADOW:       u32 = 16;
+const CMD_IMAGE_SUBRECT:      u32 = 17;
+const CMD_PUSH_CLIP_PATH:     u32 = 18;
+const CMD_MASK_CONTENT_SPLIT: u32 = 19;
 
 const DL_FLAG_FIXED:            u32 = 1;
 const DL_FLAG_RADII4:           u32 = 2;
@@ -34,6 +36,7 @@ const DL_FLAG_GRAD_REPEATING:   u32 = 8;
 const DL_FLAG_GRAD_RADIAL_GEOM: u32 = 16;
 const DL_FLAG_SHADOW_CUTOUT:    u32 = 4;
 const DL_FLAG_RADII8:           u32 = 32;
+const DL_FLAG_GRAD_CONIC:       u32 = 64;
 const DL_FLAG_LAYER_MODE_MASK:  u32 = 0xFF00;
 
 const LAYER_MODE_OPACITY:      u32 = 0;
@@ -41,6 +44,33 @@ const LAYER_MODE_BLUR:         u32 = 1;
 const LAYER_MODE_COLOR_MATRIX: u32 = 2;
 const LAYER_MODE_BACKDROP:     u32 = 3;
 const LAYER_MODE_FILTER_CHAIN: u32 = 4;
+const LAYER_MODE_BLEND:        u32 = 5;
+const LAYER_MODE_ALPHA_MASK:   u32 = 6;
+
+const CLIP_PATH_INSET:        u32 = 1;
+const CLIP_PATH_CIRCLE:       u32 = 2;
+const CLIP_PATH_ELLIPSE:      u32 = 3;
+const CLIP_PATH_POLYGON:      u32 = 4;
+const CLIP_FILL_NONZERO:      u32 = 0;
+const CLIP_FILL_EVENODD:      u32 = 1;
+const MAX_CLIP_POLYGON_VERTS: i64 = 32;
+
+const BLEND_NORMAL:      u32 = 0;
+const BLEND_MULTIPLY:    u32 = 1;
+const BLEND_SCREEN:      u32 = 2;
+const BLEND_OVERLAY:     u32 = 3;
+const BLEND_DARKEN:      u32 = 4;
+const BLEND_LIGHTEN:     u32 = 5;
+const BLEND_COLOR_DODGE: u32 = 6;
+const BLEND_COLOR_BURN:  u32 = 7;
+const BLEND_HARD_LIGHT:  u32 = 8;
+const BLEND_SOFT_LIGHT:  u32 = 9;
+const BLEND_DIFFERENCE:  u32 = 10;
+const BLEND_EXCLUSION:   u32 = 11;
+const BLEND_HUE:         u32 = 12;
+const BLEND_SATURATION:  u32 = 13;
+const BLEND_COLOR:       u32 = 14;
+const BLEND_LUMINOSITY:  u32 = 15;
 
 const FILTER_OP_BLUR:        u32 = 1;
 const FILTER_OP_GRAYSCALE:   u32 = 2;
@@ -117,6 +147,13 @@ enum GradientKind {
     Radial,
     RepeatingLinear,
     RepeatingRadial,
+    Conic,
+    RepeatingConic,
+}
+
+struct Point2D {
+    x: f32 = 0.0,
+    y: f32 = 0.0,
 }
 
 struct RadialGradientGeom {
@@ -843,6 +880,8 @@ fn dl_gradient_flags(kind: GradientKind) -> u32 {
         Radial => { return DL_FLAG_GRAD_RADIAL; },
         RepeatingLinear => { return DL_FLAG_GRAD_REPEATING; },
         RepeatingRadial => { return DL_FLAG_GRAD_RADIAL | DL_FLAG_GRAD_REPEATING; },
+        Conic => { return DL_FLAG_GRAD_CONIC; },
+        RepeatingConic => { return DL_FLAG_GRAD_CONIC | DL_FLAG_GRAD_REPEATING; },
     }
 }
 
@@ -887,7 +926,7 @@ fn dl_push_gradient(
     let cr, mr = dl_clamp_radii(radii, w, h);
     let uniform = dl_radii_is_uniform(cr);
     var gflags = dl_gradient_flags(kind);
-    let use_rgeom = (gflags & DL_FLAG_GRAD_RADIAL) != 0 && radial.explicit;
+    let use_rgeom = (gflags & (DL_FLAG_GRAD_RADIAL | DL_FLAG_GRAD_CONIC)) != 0 && radial.explicit;
     if use_rgeom {
         guard dl_is_finite_f32(radial.cx) && dl_is_finite_f32(radial.cy)
             && dl_is_finite_f32(radial.rx) && dl_is_finite_f32(radial.ry)
@@ -1374,7 +1413,7 @@ fn dl_push_gradient_radii8(
         );
     }
     var gflags = dl_gradient_flags(kind) | DL_FLAG_RADII8;
-    let use_rgeom = (gflags & DL_FLAG_GRAD_RADIAL) != 0 && radial.explicit;
+    let use_rgeom = (gflags & (DL_FLAG_GRAD_RADIAL | DL_FLAG_GRAD_CONIC)) != 0 && radial.explicit;
     if use_rgeom {
         guard dl_is_finite_f32(radial.cx) && dl_is_finite_f32(radial.cy)
             && dl_is_finite_f32(radial.rx) && dl_is_finite_f32(radial.ry)
@@ -1638,6 +1677,303 @@ fn dl_push_layer_backdrop(
     });
     dl.layer_depth += 1;
     return GfxError.Ok;
+}
+
+fn dl_clip_depth_ok(dl: const DisplayList&) -> bool {
+    let cap_depth = if dl.limits.max_clip_depth < MAX_DISPLAY_CLIP_DEPTH {
+        dl.limits.max_clip_depth
+    } else {
+        MAX_DISPLAY_CLIP_DEPTH
+    };
+    return dl.clip_depth < cap_depth;
+}
+
+fn dl_radii8_finite(r: EllipticalRadii) -> bool {
+    return dl_is_finite_f32(r.tl_x) && dl_is_finite_f32(r.tl_y)
+        && dl_is_finite_f32(r.tr_x) && dl_is_finite_f32(r.tr_y)
+        && dl_is_finite_f32(r.br_x) && dl_is_finite_f32(r.br_y)
+        && dl_is_finite_f32(r.bl_x) && dl_is_finite_f32(r.bl_y);
+}
+
+fn dl_push_conic_gradient(
+    dl:        DisplayList&,
+    x:         f32,
+    y:         f32,
+    w:         f32,
+    h:         f32,
+    from_deg:  f32,
+    radii:     CornerRadii,
+    stops:     const GradientStop[:],
+    cx:        f32  = 0.5,
+    cy:        f32  = 0.5,
+    repeating: bool = false,
+    opacity:   f32  = 1.0,
+) -> GfxError {
+    guard dl_is_finite_f32(cx) && dl_is_finite_f32(cy) else { return GfxError.InvalidArg; }
+    let use_center = dl_fabs_f32(cx - 0.5) > 0.0001 || dl_fabs_f32(cy - 0.5) > 0.0001;
+    let geom = RadialGradientGeom { cx: cx, cy: cy, rx: 1.0, ry: 1.0, explicit: use_center };
+    let kind = if repeating { GradientKind.RepeatingConic } else { GradientKind.Conic };
+    return dl_push_gradient(dl, x, y, w, h, kind, from_deg, radii, stops, opacity, geom);
+}
+
+fn dl_push_conic_gradient_radii8(
+    dl:        DisplayList&,
+    x:         f32,
+    y:         f32,
+    w:         f32,
+    h:         f32,
+    from_deg:  f32,
+    radii:     EllipticalRadii,
+    stops:     const GradientStop[:],
+    cx:        f32  = 0.5,
+    cy:        f32  = 0.5,
+    repeating: bool = false,
+    opacity:   f32  = 1.0,
+) -> GfxError {
+    guard dl_is_finite_f32(cx) && dl_is_finite_f32(cy) else { return GfxError.InvalidArg; }
+    let use_center = dl_fabs_f32(cx - 0.5) > 0.0001 || dl_fabs_f32(cy - 0.5) > 0.0001;
+    let geom = RadialGradientGeom { cx: cx, cy: cy, rx: 1.0, ry: 1.0, explicit: use_center };
+    let kind = if repeating { GradientKind.RepeatingConic } else { GradientKind.Conic };
+    return dl_push_gradient_radii8(dl, x, y, w, h, kind, from_deg, radii, stops, opacity, geom);
+}
+
+fn dl_push_clip_path_inset(
+    dl:    DisplayList&,
+    x:     f32,
+    y:     f32,
+    w:     f32,
+    h:     f32,
+    radii: EllipticalRadii = EllipticalRadii { .. },
+) -> GfxError {
+    guard dl_is_finite_f32(x) && dl_is_finite_f32(y) && dl_is_finite_f32(w) && dl_is_finite_f32(h)
+        && w >= 0.0 && h >= 0.0 && dl_radii8_finite(radii)
+    else {
+        return GfxError.InvalidArg;
+    }
+    guard dl_clip_depth_ok(dl) else { return GfxError.LimitExceeded; }
+    let cr, _ = dl_clamp_radii8(radii, w, h);
+    let rerr = dl_reserve_sideband(dl, 56);
+    guard rerr == GfxError.Ok else { return rerr; }
+    let start = dl.text_buf.len as! u32;
+    binary::write_u32le(dl.text_buf, CLIP_PATH_INSET);
+    binary::write_u32le(dl.text_buf, 0);
+    binary::write_f32le(dl.text_buf, x);
+    binary::write_f32le(dl.text_buf, y);
+    binary::write_f32le(dl.text_buf, w);
+    binary::write_f32le(dl.text_buf, h);
+    dl_append_radii8(dl.text_buf, cr);
+    dl.cmds.push(DisplayCmd {
+        kind:       CMD_PUSH_CLIP_PATH,
+        x:          x,
+        y:          y,
+        w:          w,
+        h:          h,
+        text_start: start,
+        text_len:   56,
+    });
+    dl.clip_depth += 1;
+    return GfxError.Ok;
+}
+
+fn dl_push_clip_path_circle(
+    dl: DisplayList&,
+    cx: f32,
+    cy: f32,
+    r:  f32,
+) -> GfxError {
+    guard dl_is_finite_f32(cx) && dl_is_finite_f32(cy) && dl_is_finite_f32(r) && r >= 0.0
+        && dl_is_finite_f32(cx - r) && dl_is_finite_f32(cy - r) && dl_is_finite_f32(r * 2.0)
+    else {
+        return GfxError.InvalidArg;
+    }
+    guard dl_clip_depth_ok(dl) else { return GfxError.LimitExceeded; }
+    let rerr = dl_reserve_sideband(dl, 20);
+    guard rerr == GfxError.Ok else { return rerr; }
+    let start = dl.text_buf.len as! u32;
+    binary::write_u32le(dl.text_buf, CLIP_PATH_CIRCLE);
+    binary::write_u32le(dl.text_buf, 0);
+    binary::write_f32le(dl.text_buf, cx);
+    binary::write_f32le(dl.text_buf, cy);
+    binary::write_f32le(dl.text_buf, r);
+    dl.cmds.push(DisplayCmd {
+        kind:       CMD_PUSH_CLIP_PATH,
+        x:          cx - r,
+        y:          cy - r,
+        w:          r * 2.0,
+        h:          r * 2.0,
+        text_start: start,
+        text_len:   20,
+    });
+    dl.clip_depth += 1;
+    return GfxError.Ok;
+}
+
+fn dl_push_clip_path_ellipse(
+    dl: DisplayList&,
+    cx: f32,
+    cy: f32,
+    rx: f32,
+    ry: f32,
+) -> GfxError {
+    guard dl_is_finite_f32(cx) && dl_is_finite_f32(cy)
+        && dl_is_finite_f32(rx) && dl_is_finite_f32(ry) && rx >= 0.0 && ry >= 0.0
+        && dl_is_finite_f32(cx - rx) && dl_is_finite_f32(cy - ry)
+        && dl_is_finite_f32(rx * 2.0) && dl_is_finite_f32(ry * 2.0)
+    else {
+        return GfxError.InvalidArg;
+    }
+    guard dl_clip_depth_ok(dl) else { return GfxError.LimitExceeded; }
+    let rerr = dl_reserve_sideband(dl, 24);
+    guard rerr == GfxError.Ok else { return rerr; }
+    let start = dl.text_buf.len as! u32;
+    binary::write_u32le(dl.text_buf, CLIP_PATH_ELLIPSE);
+    binary::write_u32le(dl.text_buf, 0);
+    binary::write_f32le(dl.text_buf, cx);
+    binary::write_f32le(dl.text_buf, cy);
+    binary::write_f32le(dl.text_buf, rx);
+    binary::write_f32le(dl.text_buf, ry);
+    dl.cmds.push(DisplayCmd {
+        kind:       CMD_PUSH_CLIP_PATH,
+        x:          cx - rx,
+        y:          cy - ry,
+        w:          rx * 2.0,
+        h:          ry * 2.0,
+        text_start: start,
+        text_len:   24,
+    });
+    dl.clip_depth += 1;
+    return GfxError.Ok;
+}
+
+fn dl_push_clip_path_polygon(
+    dl:        DisplayList&,
+    pts:       const Point2D[:],
+    fill_rule: u32 = CLIP_FILL_NONZERO,
+) -> GfxError {
+    guard pts.len >= 3 && pts.len <= MAX_CLIP_POLYGON_VERTS && fill_rule <= CLIP_FILL_EVENODD else {
+        return GfxError.InvalidArg;
+    }
+    guard dl_is_finite_f32(pts[0].x) && dl_is_finite_f32(pts[0].y) else {
+        return GfxError.InvalidArg;
+    }
+    var min_x = pts[0].x;
+    var max_x = pts[0].x;
+    var min_y = pts[0].y;
+    var max_y = pts[0].y;
+    for i in 1..pts.len {
+        let px = pts[i].x;
+        let py = pts[i].y;
+        guard dl_is_finite_f32(px) && dl_is_finite_f32(py) else { return GfxError.InvalidArg; }
+        if px < min_x { min_x = px; }
+        if px > max_x { max_x = px; }
+        if py < min_y { min_y = py; }
+        if py > max_y { max_y = py; }
+    }
+    let bw = max_x - min_x;
+    let bh = max_y - min_y;
+    guard dl_is_finite_f32(bw) && dl_is_finite_f32(bh) else { return GfxError.InvalidArg; }
+    guard dl_clip_depth_ok(dl) else { return GfxError.LimitExceeded; }
+    let extra: i64 = 8 + pts.len * 8;
+    let rerr = dl_reserve_sideband(dl, extra);
+    guard rerr == GfxError.Ok else { return rerr; }
+    let start = dl.text_buf.len as! u32;
+    let packed: u32 = (pts.len as! u32) | ((fill_rule & 1) << 16);
+    binary::write_u32le(dl.text_buf, CLIP_PATH_POLYGON);
+    binary::write_u32le(dl.text_buf, packed);
+    for i in 0..pts.len {
+        binary::write_f32le(dl.text_buf, pts[i].x);
+        binary::write_f32le(dl.text_buf, pts[i].y);
+    }
+    dl.cmds.push(DisplayCmd {
+        kind:       CMD_PUSH_CLIP_PATH,
+        x:          min_x,
+        y:          min_y,
+        w:          bw,
+        h:          bh,
+        text_start: start,
+        text_len:   extra as! u32,
+    });
+    dl.clip_depth += 1;
+    return GfxError.Ok;
+}
+
+fn dl_push_layer_blend(
+    dl:         DisplayList&,
+    x:          f32,
+    y:          f32,
+    w:          f32,
+    h:          f32,
+    blend_mode: u32,
+    opacity:    f32             = 1.0,
+    radii:      EllipticalRadii = EllipticalRadii { .. },
+) -> GfxError {
+    guard blend_mode <= BLEND_LUMINOSITY
+        && dl_is_finite_f32(x) && dl_is_finite_f32(y) && dl_is_finite_f32(w) && dl_is_finite_f32(h)
+        && dl_is_finite_f32(opacity)
+    else {
+        return GfxError.InvalidArg;
+    }
+    guard dl_layer_depth_ok(dl) else { return GfxError.LimitExceeded; }
+    let cr, rflag, rbytes = dl_layer_radii_meta(radii, w, h);
+    let rerr = dl_reserve_sideband(dl, rbytes);
+    guard rerr == GfxError.Ok else { return rerr; }
+    let start = if rbytes > 0 { dl.text_buf.len as! u32 } else { 0 };
+    dl_append_layer_radii(dl.text_buf, cr, rflag);
+    dl.cmds.push(DisplayCmd {
+        kind:       CMD_PUSH_LAYER,
+        flags:      ((LAYER_MODE_BLEND & 0xFF) << 8) | rflag,
+        x:          x,
+        y:          y,
+        w:          w,
+        h:          h,
+        p0:         dl_clamp_opacity(opacity),
+        p1:         blend_mode,
+        rgba:       0xFFFFFFFF,
+        text_start: start,
+        text_len:   rbytes as! u32,
+    });
+    dl.layer_depth += 1;
+    return GfxError.Ok;
+}
+
+fn dl_push_layer_alpha_mask(
+    dl:      DisplayList&,
+    x:       f32,
+    y:       f32,
+    w:       f32,
+    h:       f32,
+    opacity: f32             = 1.0,
+    radii:   EllipticalRadii = EllipticalRadii { .. },
+) -> GfxError {
+    guard dl_is_finite_f32(x) && dl_is_finite_f32(y) && dl_is_finite_f32(w) && dl_is_finite_f32(h)
+        && dl_is_finite_f32(opacity)
+    else {
+        return GfxError.InvalidArg;
+    }
+    guard dl_layer_depth_ok(dl) else { return GfxError.LimitExceeded; }
+    let cr, rflag, rbytes = dl_layer_radii_meta(radii, w, h);
+    let rerr = dl_reserve_sideband(dl, rbytes);
+    guard rerr == GfxError.Ok else { return rerr; }
+    let start = if rbytes > 0 { dl.text_buf.len as! u32 } else { 0 };
+    dl_append_layer_radii(dl.text_buf, cr, rflag);
+    dl.cmds.push(DisplayCmd {
+        kind:       CMD_PUSH_LAYER,
+        flags:      ((LAYER_MODE_ALPHA_MASK & 0xFF) << 8) | rflag,
+        x:          x,
+        y:          y,
+        w:          w,
+        h:          h,
+        p0:         dl_clamp_opacity(opacity),
+        rgba:       0xFFFFFFFF,
+        text_start: start,
+        text_len:   rbytes as! u32,
+    });
+    dl.layer_depth += 1;
+    return GfxError.Ok;
+}
+
+fn dl_push_mask_split(dl: DisplayList&) -> GfxError {
+    return dl_push_cmd(dl, DisplayCmd { kind: CMD_MASK_CONTENT_SPLIT });
 }
 
 // Deterministic pure-Goose UTF-8 text metrics fallback for headless layout
