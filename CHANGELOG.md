@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.6.0](https://github.com/Lemon4ksan/goose-raven/compare/v0.5.1...v0.6.0) (2026-12-15)
+
+
+### Features
+
+* **compositor:** add conic gradients, geometric clip-path, mix-blend-mode, and alpha-mask layers ([#12](https://github.com/Lemon4ksan/goose-raven/issues/12)) ([6f257f6](https://github.com/Lemon4ksan/goose-raven/commit/6f257f661b50a5d9656bc76662bfce71b0db426d))
+
 ## [0.5.1](https://github.com/Lemon4ksan/goose-raven/compare/v0.5.0...v0.5.1) (2026-12-14)
 
 
