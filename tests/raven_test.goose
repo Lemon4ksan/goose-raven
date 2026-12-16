@@ -2518,6 +2518,205 @@ fn test_v060_vulkan_and_null_verification(t: lit::T&) {
     raven::texture_destroy(mask_tex);
 }
 
+fn push_crisp_stripes(
+    dl:       raven::DisplayList&,
+    x:        f32,
+    y:        f32,
+    pitch:    f32,
+    count:    i32,
+    len:      f32,
+    vertical: bool,
+) {
+    for idx in count {
+        let off = idx * pitch * 2.0;
+        let rx = if vertical { x + off } else { x };
+        let ry = if vertical { y } else { y + off };
+        let rw = if vertical { pitch } else { len };
+        let rh = if vertical { len } else { pitch };
+        let _ = raven::dl_push_rect(dl, rx, ry, rw, rh, 0.0, 0xFFFFFFFF);
+    }
+}
+
+fn assert_stripe_pair(
+    t:       lit::T&,
+    cap:     const u8[:],
+    cw:      i32,
+    on_x:    i32,
+    on_y:    i32,
+    off_x:   i32,
+    off_y:   i32,
+    min_on:  u8,
+    max_on:  u8,
+    msg_on:  const u8[:],
+    msg_off: const u8[:],
+) {
+    let r_on, _, _, _ = px_at(cap, cw, on_x, on_y);
+    let r_off, _, _, _ = px_at(cap, cw, off_x, off_y);
+    t.assert_true(r_on >= min_on && r_on <= max_on, msg_on);
+    t.assert_true(r_off < 12, msg_off);
+}
+
+fn test_tall_viewport_clipped_and_noop_layers(t: lit::T&) {
+    let cfg = raven::GfxConfig {
+        backend:               raven::GfxBackend.Vulkan,
+        headless:              false,
+        disable_vsync:         true,
+        disable_render_thread: true,
+        ui_scale:              1.0,
+    };
+    let ierr = raven::gfx_init(cfg);
+    if ierr != raven::GfxError.Ok {
+        lit::skip(t, "Vulkan backend unavailable; tall layer verification skipped");
+        return;
+    }
+    defer raven::gfx_shutdown();
+    raven::error_capture_enable(true);
+
+    var win, werr = raven::create_canvas_window_ex("Tall Layer Crispness", 640, 400, raven::WIN_FLAG_HIDDEN);
+    if werr != raven::GfxError.Ok {
+        lit::skip(t, "Hidden 640x400 Vulkan window unavailable; tall layer verification skipped");
+        return;
+    }
+    raven::set_window_clear_color(win, 0x000000FF);
+
+    var dl = raven::DisplayList { .. };
+    raven::init_display_list(dl);
+
+    // Underlying red patch at (340, 100) to verify isolated nested blend does not leak to backdrop.
+    let _ = raven::dl_push_rect(dl, 340.0, 100.0, 60.0, 60.0, 0.0, 0xFF0000FF);
+
+    // 1. Tall 1280x10000 no-op OPACITY(1.0) layer without nested BLEND -> fast-path directly on painter.
+    let _ = raven::dl_push_layer(dl, 0.0, 0.0, 1280.0, 10000.0, 1.0, raven::LAYER_MODE_OPACITY);
+    push_crisp_stripes(dl, 40.0, 40.0, 1.0, 8, 40.0, true);
+    push_crisp_stripes(dl, 80.0, 40.0, 1.0, 8, 40.0, false);
+    let _ = raven::dl_pop_layer(dl);
+
+    // 2. Tall 1280x10000 OPACITY(0.8) layer -> offscreen path clipped to 640x400 viewport (1:1).
+    let _ = raven::dl_push_layer(dl, 0.0, 0.0, 1280.0, 10000.0, 0.8, raven::LAYER_MODE_OPACITY);
+    push_crisp_stripes(dl, 160.0, 40.0, 2.0, 6, 40.0, true);
+    push_crisp_stripes(dl, 220.0, 40.0, 2.0, 6, 40.0, false);
+    let _ = raven::dl_pop_layer(dl);
+
+    // 3. Scrolled tall 1280x10000 OPACITY(0.8) layer (ty = -3000) with stripes at local y=3200 -> screen y=200.
+    let _ = raven::dl_push_transform(dl, raven::Transform2D { a: 1.0, d: 1.0, ty: -3000.0, .. });
+    let _ = raven::dl_push_layer(dl, 0.0, 0.0, 1280.0, 10000.0, 0.8, raven::LAYER_MODE_OPACITY);
+    push_crisp_stripes(dl, 160.0, 3200.0, 2.0, 6, 40.0, true);
+    let _ = raven::dl_pop_layer(dl);
+    let _ = raven::dl_pop_transform(dl);
+
+    // 4. Tall 1280x10000 OPACITY(1.0) layer WITH nested LAYER_MODE_BLEND -> keeps isolation AND stays 1:1.
+    let _ = raven::dl_push_layer(dl, 0.0, 0.0, 1280.0, 10000.0, 1.0, raven::LAYER_MODE_OPACITY);
+    let _ = raven::dl_push_layer_blend(dl, 340.0, 100.0, 60.0, 60.0, raven::BLEND_MULTIPLY, 1.0);
+    let _ = raven::dl_push_rect(dl, 340.0, 100.0, 60.0, 60.0, 0.0, 0x00FF00FF);
+    let _ = raven::dl_pop_layer(dl);
+    push_crisp_stripes(dl, 440.0, 100.0, 2.0, 6, 40.0, true);
+    let _ = raven::dl_pop_layer(dl);
+
+    t.assert_true(raven::submit_display_list(win, dl) == raven::GfxError.Ok, "tall layer submit ok");
+    t.assert_true(raven::gfx_draw_frame(), "tall layer draw_frame ok");
+
+    var cap: u8[>..] = [];
+    let cw, ch, cok = raven::capture_window_rgba(win, cap);
+    if !cok || cw < 630 || ch < 390 {
+        lit::skip(t, "640x400 Vulkan capture unavailable");
+        return;
+    }
+
+    // Check 1: 1px vertical and horizontal stripes in opacity=1.0 fast-path stay razor sharp.
+    assert_stripe_pair(
+        t, cap[..], cw, 40, 60, 41, 60, 240, 255,
+        "opacity=1.0 fast-path 1px vertical stripe stays white",
+        "opacity=1.0 fast-path 1px vertical gap stays black",
+    );
+    assert_stripe_pair(
+        t, cap[..], cw, 100, 40, 100, 41, 240, 255,
+        "opacity=1.0 fast-path 1px horizontal stripe stays white",
+        "opacity=1.0 fast-path 1px horizontal gap stays black",
+    );
+
+    // Check 2: 2px stripes in tall 1280x10000 opacity=0.8 layer stay crisp at 1:1 (~204 vs ~0).
+    assert_stripe_pair(
+        t, cap[..], cw, 160, 60, 162, 60, 190, 220,
+        "tall opacity=0.8 layer vertical 2px stripe crisp 1:1",
+        "tall opacity=0.8 layer vertical 2px gap unblurred",
+    );
+    assert_stripe_pair(
+        t, cap[..], cw, 240, 40, 240, 42, 190, 220,
+        "tall opacity=0.8 layer horizontal 2px stripe crisp 1:1",
+        "tall opacity=0.8 layer horizontal 2px gap unblurred",
+    );
+
+    // Check 3: Scrolled tall layer (ty=-3000) renders local y=3200 crisply at screen y=200.
+    assert_stripe_pair(
+        t, cap[..], cw, 160, 220, 162, 220, 190, 220,
+        "scrolled tall opacity=0.8 layer stripe crisp 1:1",
+        "scrolled tall opacity=0.8 layer gap unblurred",
+    );
+
+    // Check 4: Isolation preserved for nested blend (stays green over red backdrop) + 2px stripe crisp.
+    let iso_r, iso_g, iso_b, _ = px_at(cap[..], cw, 370, 130);
+    t.assert_true(
+        iso_r < 12 && iso_g > 240 && iso_b < 12,
+        "opacity=1.0 layer with nested blend preserves isolation",
+    );
+    assert_stripe_pair(
+        t, cap[..], cw, 440, 120, 442, 120, 240, 255,
+        "opacity=1.0 layer with nested blend keeps 2px stripe crisp",
+        "opacity=1.0 layer with nested blend keeps 2px gap black",
+    );
+}
+
+fn test_hidpi_layer_crispness(t: lit::T&) {
+    let cfg = raven::GfxConfig {
+        backend:               raven::GfxBackend.Vulkan,
+        headless:              false,
+        disable_vsync:         true,
+        disable_render_thread: true,
+        ui_scale:              2.0,
+    };
+    let ierr = raven::gfx_init(cfg);
+    if ierr != raven::GfxError.Ok {
+        lit::skip(t, "Vulkan backend unavailable; HiDPI layer verification skipped");
+        return;
+    }
+    defer raven::gfx_shutdown();
+
+    var win, werr = raven::create_canvas_window_ex("HiDPI Layer", 400, 300, raven::WIN_FLAG_HIDDEN);
+    if werr != raven::GfxError.Ok {
+        lit::skip(t, "Hidden HiDPI Vulkan window unavailable; HiDPI verification skipped");
+        return;
+    }
+    raven::set_window_clear_color(win, 0x000000FF);
+
+    var dl = raven::DisplayList { .. };
+    raven::init_display_list(dl);
+    let _ = raven::dl_push_layer(dl, 0.0, 0.0, 400.0, 10000.0, 0.8, raven::LAYER_MODE_OPACITY);
+    // 0.5 logical px wide rect -> 1 physical px at 2x HiDPI; fails to hit ~204 if rasterized at 1x.
+    let _ = raven::dl_push_rect(dl, 70.0, 50.0, 0.5, 40.0, 0.0, 0xFFFFFFFF);
+    let _ = raven::dl_pop_layer(dl);
+
+    t.assert_true(raven::submit_display_list(win, dl) == raven::GfxError.Ok, "HiDPI submit ok");
+    t.assert_true(raven::gfx_draw_frame(), "HiDPI draw_frame ok");
+
+    var cap: u8[>..] = [];
+    let cw, ch, cok = raven::capture_window_rgba(win, cap);
+    if !cok || cw < 790 || ch < 590 {
+        lit::skip(t, "HiDPI Vulkan capture unavailable");
+        return;
+    }
+
+    let eff_scale = cw / 400.0;
+    let cx = (70.25 * eff_scale) as! i32;
+    let cy = (70.0 * eff_scale) as! i32;
+    let lx = (69.6 * eff_scale) as! i32;
+    let rx = (70.9 * eff_scale) as! i32;
+    let r_mid, _, _, _ = px_at(cap[..], cw, cx, cy);
+    let r_left, _, _, _ = px_at(cap[..], cw, lx, cy);
+    let r_right, _, _, _ = px_at(cap[..], cw, rx, cy);
+    t.assert_true(r_mid >= 185 && r_mid <= 225, "HiDPI 2x layer renders 0.5-logical-px rect at full coverage");
+    t.assert_true(r_left < 15 && r_right < 15, "HiDPI 2x layer keeps flanking physical pixels sharp");
+}
+
 fn main() {
     var runner = lit::new_runner("goose-raven Standalone Bridge Suite", lit::Verbosity.Verbose);
     lit::run_case(runner, "1. DisplayList Primitives & Clear", test_display_list_primitives);
@@ -2537,6 +2736,8 @@ fn main() {
     lit::run_case(runner, "15. v0.5.1 Gradient Hard-Stop & Repeating Seam AA", test_v051_gradient_hardstop_aa);
     lit::run_case(runner, "16. v0.6.0 Builders & Limits (Conic, ClipPath, Blend, Mask)", test_v060_builders_and_limits);
     lit::run_case(runner, "17. v0.6.0 Vulkan Pixel Verification (Conic, ClipPath, Blend, Mask)", test_v060_vulkan_and_null_verification);
+    lit::run_case(runner, "18. Tall Viewport-Clipped & Opacity=1.0 Crisp Layers", test_tall_viewport_clipped_and_noop_layers);
+    lit::run_case(runner, "19. HiDPI 2x Layer Crispness", test_hidpi_layer_crispness);
     let ok = lit::finish(runner);
     assert(ok);
 }

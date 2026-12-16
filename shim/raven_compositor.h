@@ -2901,8 +2901,9 @@ static float gr_soft_clip_cov(
                 return 0.0f;
             }
         } else {
+            float px_sc = (inv_sx > 0.0f && inv_sy > 0.0f) ? (1.0f / gr_maxf(inv_sx, inv_sy)) : 1.0f;
             float d = gr_sd_round_box8_local(wx - cl->x, wy - cl->y, cl->w, cl->h, &cl->radii);
-            float c = gr_clampf(0.5f - d, 0.0f, 1.0f);
+            float c = gr_clampf(0.5f - d * px_sc, 0.0f, 1.0f);
             if (c <= 0.0f) { return 0.0f; }
             cov *= c;
         }
@@ -3830,6 +3831,47 @@ static uint64_t gr_hash_cmd_range(
     return h;
 }
 
+static float gr_slot_dpi_scale(const GrWindowSlot *slot) {
+    if (!slot || !gr_is_finite(slot->last_canvas_scale)
+        || slot->last_canvas_scale <= 0.0f || slot->last_canvas_scale > 64.0f)
+    {
+        return 1.0f;
+    }
+    return slot->last_canvas_scale;
+}
+
+static uint64_t gr_hash_layer_viewport(
+    uint64_t key,
+    float    vx0,
+    float    vy0,
+    float    vw,
+    float    vh,
+    float    dpi_scale
+) {
+    key = gr_fnv1a_i32(key, gr_q_halfpx(vx0));
+    key = gr_fnv1a_i32(key, gr_q_halfpx(vy0));
+    key = gr_fnv1a_i32(key, gr_q_halfpx(vw));
+    key = gr_fnv1a_i32(key, gr_q_halfpx(vh));
+    key = gr_fnv1a_i32(key, (int32_t)(dpi_scale * 1024.0f + 0.5f));
+    return key;
+}
+
+static void gr_calc_layer_dims(
+    float  vw,
+    float  vh,
+    float  dpi_scale,
+    int   *out_w,
+    int   *out_h
+) {
+    float sc = 1.0f;
+    gr_calc_bounded_dims(
+        vw * dpi_scale, vh * dpi_scale,
+        GR_LAYER_MAX_DIM, GR_LAYER_MAX_PIXELS, 2,
+        out_w, out_h, &sc
+    );
+    (void)sc;
+}
+
 // Rasterizes a rotated single primitive into `layer_cache` over its transformed AABB.
 static void draw_rotated_cmd_cached(
     GrRPainter         *painter,
@@ -3865,7 +3907,9 @@ static void draw_rotated_cmd_cached(
         return;
     }
 
+    float dpi_scale = gr_slot_dpi_scale(slot);
     uint64_t key = gr_hash_cmd_range(slot, cmd_idx, cmd_idx + 1u, xform, clips, clip_depth);
+    key = gr_fnv1a_i32(key, (int32_t)(dpi_scale * 1024.0f + 0.5f));
     key = gr_fnv1a_i32(key, 0x524F5431);
     GrRid cached = gr_layer_cache_find(key);
     if (rid_valid(cached)) {
@@ -3874,9 +3918,7 @@ static void draw_rotated_cmd_cached(
     }
 
     int out_w = 2, out_h = 2;
-    float sc = 1.0f;
-    gr_calc_bounded_dims(aw, ah, GR_LAYER_MAX_DIM, GR_LAYER_MAX_PIXELS, 2, &out_w, &out_h, &sc);
-    (void)sc;
+    gr_calc_layer_dims(aw, ah, dpi_scale, &out_w, &out_h);
 
     float *fbuf = (float *)calloc((size_t)out_w * (size_t)out_h * 4u, sizeof(float));
     if (!fbuf) {
@@ -4491,12 +4533,10 @@ static int execute_backdrop_layer(
     }
     float direct_blur = (lc->p1 > 0.5f) ? gr_minf(lc->p1, 64.0f) : 0.0f;
 
+    float dpi_scale = gr_slot_dpi_scale(slot);
     uint64_t key = gr_hash_cmd_range(slot, 0u, push_idx, xform, clips, clip_depth);
     key = gr_fnv1a_u32(key, slot->clear_rgba);
-    key = gr_fnv1a_i32(key, gr_q_halfpx(vx0));
-    key = gr_fnv1a_i32(key, gr_q_halfpx(vy0));
-    key = gr_fnv1a_i32(key, gr_q_halfpx(vw));
-    key = gr_fnv1a_i32(key, gr_q_halfpx(vh));
+    key = gr_hash_layer_viewport(key, vx0, vy0, vw, vh, dpi_scale);
     key = gr_fnv1a_bytes(key, lc, sizeof(*lc));
     if (sb && sb_len > 0u) {
         key = gr_fnv1a_bytes(key, sb, sb_len);
@@ -4506,14 +4546,12 @@ static int execute_backdrop_layer(
     GrRid tex = gr_layer_cache_find(key);
     if (!rid_valid(tex)) {
         int crop_w = 2, crop_h = 2;
-        float sc = 1.0f;
-        gr_calc_bounded_dims(vw, vh, GR_LAYER_MAX_DIM, GR_LAYER_MAX_PIXELS, 2, &crop_w, &crop_h, &sc);
+        gr_calc_layer_dims(vw, vh, dpi_scale, &crop_w, &crop_h);
         float scale_x = (float)crop_w / vw;
         float scale_y = (float)crop_h / vh;
         if (!gr_is_finite(scale_x) || !gr_is_finite(scale_y) || scale_x <= 0.0f || scale_y <= 0.0f) {
             return 0;
         }
-        (void)sc;
 
         size_t crop_npix = (size_t)crop_w * (size_t)crop_h;
         float *fbuf = (float *)malloc(crop_npix * 4u * sizeof(float));
@@ -4657,20 +4695,16 @@ static void execute_blend_layer(
         return;
     }
 
+    float dpi_scale = gr_slot_dpi_scale(slot);
     uint64_t key = gr_hash_cmd_range(slot, 0u, pop_idx, xform, clips, clip_depth);
     key = gr_fnv1a_u32(key, slot->clear_rgba);
-    key = gr_fnv1a_i32(key, gr_q_halfpx(vx0));
-    key = gr_fnv1a_i32(key, gr_q_halfpx(vy0));
-    key = gr_fnv1a_i32(key, gr_q_halfpx(vw));
-    key = gr_fnv1a_i32(key, gr_q_halfpx(vh));
+    key = gr_hash_layer_viewport(key, vx0, vy0, vw, vh, dpi_scale);
     key = gr_fnv1a_i32(key, 0x424C4E44);
 
     GrRid tex = gr_layer_cache_find(key);
     if (!rid_valid(tex)) {
         int out_w = 2, out_h = 2;
-        float sc = 1.0f;
-        gr_calc_bounded_dims(vw, vh, GR_LAYER_MAX_DIM, GR_LAYER_MAX_PIXELS, 2, &out_w, &out_h, &sc);
-        (void)sc;
+        gr_calc_layer_dims(vw, vh, dpi_scale, &out_w, &out_h);
         size_t npix = (size_t)out_w * (size_t)out_h;
         float *bg_rgba = (float *)malloc(npix * 4u * sizeof(float));
         float *src_rgba = (float *)calloc(npix * 4u, sizeof(float));
@@ -4777,19 +4811,15 @@ static void execute_alpha_mask_layer(
         return;
     }
 
+    float dpi_scale = gr_slot_dpi_scale(slot);
     uint64_t key = gr_hash_cmd_range(slot, push_idx, pop_idx, xform, clips, clip_depth);
-    key = gr_fnv1a_i32(key, gr_q_halfpx(vx0));
-    key = gr_fnv1a_i32(key, gr_q_halfpx(vy0));
-    key = gr_fnv1a_i32(key, gr_q_halfpx(vw));
-    key = gr_fnv1a_i32(key, gr_q_halfpx(vh));
+    key = gr_hash_layer_viewport(key, vx0, vy0, vw, vh, dpi_scale);
     key = gr_fnv1a_i32(key, 0x414D534B);
 
     GrRid tex = gr_layer_cache_find(key);
     if (!rid_valid(tex)) {
         int out_w = 2, out_h = 2;
-        float sc = 1.0f;
-        gr_calc_bounded_dims(vw, vh, GR_LAYER_MAX_DIM, GR_LAYER_MAX_PIXELS, 2, &out_w, &out_h, &sc);
-        (void)sc;
+        gr_calc_layer_dims(vw, vh, dpi_scale, &out_w, &out_h);
         size_t npix = (size_t)out_w * (size_t)out_h;
         float *src_rgba = (float *)calloc(npix * 4u, sizeof(float));
         float *msk_rgba = (float *)calloc(npix * 4u, sizeof(float));
@@ -4870,19 +4900,15 @@ static size_t execute_clip_path_block(
     sub_clips[clip_depth] = entry;
     int sub_clip_depth = clip_depth + 1;
 
+    float dpi_scale = gr_slot_dpi_scale(slot);
     uint64_t key = gr_hash_cmd_range(slot, push_idx, pop_idx, xform, sub_clips, sub_clip_depth);
-    key = gr_fnv1a_i32(key, gr_q_halfpx(vx0));
-    key = gr_fnv1a_i32(key, gr_q_halfpx(vy0));
-    key = gr_fnv1a_i32(key, gr_q_halfpx(vw));
-    key = gr_fnv1a_i32(key, gr_q_halfpx(vh));
+    key = gr_hash_layer_viewport(key, vx0, vy0, vw, vh, dpi_scale);
     key = gr_fnv1a_i32(key, 0x434C5050);
 
     GrRid tex = gr_layer_cache_find(key);
     if (!rid_valid(tex)) {
         int out_w = 2, out_h = 2;
-        float sc = 1.0f;
-        gr_calc_bounded_dims(vw, vh, GR_LAYER_MAX_DIM, GR_LAYER_MAX_PIXELS, 2, &out_w, &out_h, &sc);
-        (void)sc;
+        gr_calc_layer_dims(vw, vh, dpi_scale, &out_w, &out_h);
         float *fbuf = (float *)calloc((size_t)out_w * (size_t)out_h * 4u, sizeof(float));
         if (fbuf) {
             GrSoftBuf sb;
@@ -4970,6 +4996,22 @@ static size_t execute_layer_block(
         return (pop_idx < slot->cmd_count) ? pop_idx : slot->cmd_count;
     }
 
+    if (lmode == GR_LAYER_MODE_OPACITY && opacity >= 0.999f) {
+        int has_blend = 0;
+        for (size_t j = push_idx + 1u; j < pop_idx; j++) {
+            if (slot->cmds[j].kind == GR_CMD_PUSH_LAYER) {
+                uint32_t sub_mode = (slot->cmds[j].flags & GR_DL_FLAG_LAYER_MODE_MASK) >> 8;
+                if (sub_mode == GR_LAYER_MODE_BLEND) {
+                    has_blend = 1;
+                    break;
+                }
+            }
+        }
+        if (!has_blend) {
+            return push_idx; // Execute child commands directly on painter without offscreen buffer.
+        }
+    }
+
     float pad_l = 0.0f, pad_t = 0.0f, pad_r = 0.0f, pad_b = 0.0f;
     if (lmode == GR_LAYER_MODE_BLUR && lc->p1 > 0.5f) {
         float bp = gr_minf(lc->p1 * 1.5f + 2.0f, 64.0f);
@@ -4988,22 +5030,19 @@ static size_t execute_layer_block(
         lc->w + pad_l + pad_r, lc->h + pad_t + pad_b,
         &ax0, &ay0, &ax1, &ay1
     );
-    float lw = ax1 - ax0;
-    float lh = ay1 - ay0;
-    if (!gr_is_finite(ax0) || !gr_is_finite(ay0) || !gr_is_finite(lw) || !gr_is_finite(lh)
-        || lw <= 0.0f || lh <= 0.0f)
-    {
+    float vx0 = 0.0f, vy0 = 0.0f, vw = 0.0f, vh = 0.0f;
+    if (!gr_intersect_visible_bounds(slot, clips, clip_depth, ax0, ay0, ax1, ay1, &vx0, &vy0, &vw, &vh)) {
         return (pop_idx < slot->cmd_count) ? pop_idx : slot->cmd_count;
     }
 
+    float dpi_scale = gr_slot_dpi_scale(slot);
     uint64_t key = gr_hash_cmd_range(slot, push_idx, pop_idx, xform, clips, clip_depth);
+    key = gr_hash_layer_viewport(key, vx0, vy0, vw, vh, dpi_scale);
     key = gr_fnv1a_i32(key, 0x4C415952);
     GrRid tex = gr_layer_cache_find(key);
     if (!rid_valid(tex)) {
         int out_w = 2, out_h = 2;
-        float sc = 1.0f;
-        gr_calc_bounded_dims(lw, lh, GR_LAYER_MAX_DIM, GR_LAYER_MAX_PIXELS, 2, &out_w, &out_h, &sc);
-        (void)sc;
+        gr_calc_layer_dims(vw, vh, dpi_scale, &out_w, &out_h);
 
         float *fbuf = (float *)calloc((size_t)out_w * (size_t)out_h * 4u, sizeof(float));
         if (fbuf) {
@@ -5011,10 +5050,10 @@ static size_t execute_layer_block(
             sb.rgba = fbuf;
             sb.w = out_w;
             sb.h = out_h;
-            sb.origin_x = ax0;
-            sb.origin_y = ay0;
-            sb.scale_x = (float)out_w / lw;
-            sb.scale_y = (float)out_h / lh;
+            sb.origin_x = vx0;
+            sb.origin_y = vy0;
+            sb.scale_x = (float)out_w / vw;
+            sb.scale_y = (float)out_h / vh;
 
             gr_soft_raster_layer_range(&sb, slot, push_idx + 1u, pop_idx, xform, clips, clip_depth, 0);
             if (lmode == GR_LAYER_MODE_BLUR && lc->p1 > 0.5f) {
@@ -5046,7 +5085,7 @@ static size_t execute_layer_block(
     }
 
     if (rid_valid(tex)) {
-        g_gfx.api.Rdraw_image(painter, tex, ax0, ay0, lw, lh, 1.0f, 1.0f, 1.0f, opacity);
+        g_gfx.api.Rdraw_image(painter, tex, vx0, vy0, vw, vh, 1.0f, 1.0f, 1.0f, opacity);
     }
 
     // Replay any raw CMD_TEXT inside the layer at effective opacity, preserving nested transforms/clips/layers.
