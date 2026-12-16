@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.6.1](https://github.com/Lemon4ksan/goose-raven/compare/v0.6.0...v0.6.1) (2026-12-16)
+
+
+### Bug Fixes
+
+* **compositor:** fast-path opacity=1.0 layers and clip offscreen layers to HiDPI viewport ([08897aa](https://github.com/Lemon4ksan/goose-raven/commit/08897aa288f885e0f946b991e43021110f16cfd2))
+
 ## [0.6.0](https://github.com/Lemon4ksan/goose-raven/compare/v0.5.1...v0.6.0) (2026-12-15)
 
 
