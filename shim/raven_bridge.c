@@ -665,8 +665,8 @@ static void gr_verify_raven_abi_signatures(GrRavenApi *a) {
 #define GR_GRAD_MAX_DIM         1024
 #define GR_GRAD_MAX_PIXELS      (512u * 512u)
 #define GR_LAYER_CACHE_SLOTS    32
-#define GR_LAYER_MAX_DIM        1024
-#define GR_LAYER_MAX_PIXELS     (1024u * 1024u)
+#define GR_LAYER_MAX_DIM        4096
+#define GR_LAYER_MAX_PIXELS     (4096u * 2048u)
 #define GR_DEFERRED_TEX_CAP     512
 #define GR_MAX_AFFECT_CLIPS     4
 
@@ -795,6 +795,7 @@ typedef struct {
     size_t           text_cap;
     float            last_canvas_w;
     float            last_canvas_h;
+    float            last_canvas_scale;
     uint32_t         clear_rgba;
 } GrWindowSlot;
 
@@ -1309,6 +1310,7 @@ static void reset_slot(GrWindowSlot *slot) {
     slot->canvas_id = GR_R_INVALID_ID;
     slot->last_canvas_w = 0.0f;
     slot->last_canvas_h = 0.0f;
+    slot->last_canvas_scale = 1.0f;
     slot->clear_rgba = 0x000000FFu;
 }
 
@@ -1894,6 +1896,13 @@ static void on_canvas_paint(
     }
     slot->last_canvas_w = width;
     slot->last_canvas_h = height;
+    float win_scale = (rid_valid(slot->window_id) && g_gfx.api.Rwindow_get_scale)
+        ? g_gfx.api.Rwindow_get_scale(slot->window_id)
+        : 1.0f;
+    if (!gr_is_finite(win_scale) || win_scale <= 0.0f || win_scale > 64.0f) {
+        win_scale = 1.0f;
+    }
+    slot->last_canvas_scale = win_scale;
     g_gfx.paint_frame_seq++;
     deferred_tex_flush(0);
 
