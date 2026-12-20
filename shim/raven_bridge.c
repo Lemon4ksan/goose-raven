@@ -799,6 +799,10 @@ typedef struct {
     uint32_t         clear_rgba;
 } GrWindowSlot;
 
+// Quirk(single_thread_global): g_gfx, g_lib_gen, and g_slot_gen have no mutex
+// locks; callers must serialize init, callbacks, and DisplayList submission on
+// one thread rather than invoking bridge functions concurrently.
+// Cost: multi-threaded calls race on window slots, caches, and event rings.
 static struct {
     int              initialized;
 #ifdef _WIN32
@@ -1330,6 +1334,9 @@ static GrWindowSlot *get_slot(uint32_t handle) {
     return slot;
 }
 
+// Invariant(window_handle_gen): g_slot_gen persists across shutdown and init,
+// wraps 16-bit counters past 0 to 1, and packs (next_gen << 8) | slot_index.
+// Cost: resetting generations lets stale handles alias newly created windows.
 static GrWindowSlot *alloc_slot(uint32_t *out_handle) {
     for (uint32_t i = 0; i < GR_MAX_WINDOWS; i++) {
         if (!g_gfx.windows[i].active) {
@@ -1588,6 +1595,10 @@ static int deferred_tex_has_capacity(void) {
     return 0;
 }
 
+// Defense(deferred_tex_retire): keeps retired GPU textures alive for 2 paint
+// frames; when all GR_DEFERRED_TEX_CAP slots are full, reclaims a >=1-frame-old
+// slot or destroys tex_id immediately so queued deletions remain bounded.
+// Cost: immediate free risks GPU use-after-free; unbounded queue leaks VRAM.
 static int deferred_tex_enqueue(GrRid tex_id) {
     if (!rid_valid(tex_id)) {
         return 0;
@@ -2702,6 +2713,9 @@ static GrRid decode_image_via_wic(const uint8_t *data, size_t len) {
         0xf5c7ad2du, 0x6a8du, 0x43ddu, {0xa7u, 0xa8u, 0xa2u, 0x99u, 0x35u, 0x26u, 0x1au, 0xe9u}
     };
 
+    // Quirk(win32_com_cache): caches ole32.dll entry points in function-static
+    // variables and calls CoInitializeEx(NULL, 0) once without CoUninitialize.
+    // Cost: concurrent first calls or mismatched apartment modes fail WIC load.
     static HMODULE s_ole32 = NULL;
     static GrFnCoInitEx s_co_init = NULL;
     static GrFnCoCreateInst s_co_create = NULL;

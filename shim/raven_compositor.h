@@ -527,6 +527,9 @@ static int gr_mat_transform_rect_aa8(
 // Vulkan SPIR-V GPU fragment shader helpers (`Rshader_create` + `Rdraw_shader`)
 // ============================================================================
 
+// Defense(shader_compile_latch): sets tried_flag before calling Rshader_create
+// so broken or unsupported SPIR-V is not recompiled on every paint callback.
+// Cost: repeated shader creation stalls frame pacing on drivers lacking SPIR-V.
 static GrRid ensure_vulkan_shader(
     const uint32_t *spv,
     size_t          spv_bytes,
@@ -1253,6 +1256,9 @@ static GrRid resolve_clipped_subrect_image(
         }
     }
 
+    // Defense(mask_cache_frame_fence): skips entries used in the current paint
+    // pass and falls back to tex_id when deferred retirement queue is full.
+    // Cost: evicting a live mask texture destroys GPU resources mid-frame.
     int slot_idx = -1;
     uint64_t oldest = UINT64_MAX;
     for (int i = 0; i < GR_MASK_CACHE_SLOTS; i++) {
@@ -1440,6 +1446,10 @@ static float shadow_rounded8_alpha(
     return gr_clampf(sum, 0.0f, 1.0f);
 }
 
+// Invariant(shadow_cutout_bit2): GR_DL_FLAG_SHADOW_CUTOUT aliases bit 2 with
+// GR_DL_FLAG_GRAD_RADIAL, so this decoder runs only for CMD_SHADOW; empty tail
+// preserves legacy self-cutout, while present tails require 16 or >=48 bytes.
+// Cost: malformed tails or cross-opcode reads cause OOB reads or bad cutouts.
 static int gr_decode_shadow_cutout(
     const GrWindowSlot *slot,
     const GrDisplayCmd *c,
@@ -1944,6 +1954,10 @@ static int gr_decode_gradient(
         return 0;
     }
 
+    // Invariant(gradient_flag_exclusivity): GR_DL_FLAG_GRAD_RADIAL (bit 2) and
+    // GR_DL_FLAG_GRAD_CONIC cannot both be set, and RADIAL_GEOM requires 16
+    // finite sideband bytes with rx and ry above 1e-6f to avoid division by zero.
+    // Cost: ambiguous flags or tiny radii produce NaN UVs or out-of-bounds reads.
     memset(out, 0, sizeof(*out));
     out->is_radial = ((c->flags & GR_DL_FLAG_GRAD_RADIAL) != 0u) ? 1 : 0;
     out->is_conic  = ((c->flags & GR_DL_FLAG_GRAD_CONIC) != 0u) ? 1 : 0;

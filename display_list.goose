@@ -4,6 +4,17 @@
 // Standalone pure-Goose 2D DisplayList, TextMetrics, RavenLimits, and error
 // types for goose-raven. `DisplayCmd` uses an exact 48-byte zero-padding
 // C-ABI layout verified by `_Static_assert` in `shim/raven_bridge.c`.
+//
+// === DisplayCmd 48-byte layout ===
+// Byte offset  Field         Type
+// 0..4         kind          u32 (CMD_RECT..CMD_MASK_CONTENT_SPLIT)
+// 4..8         flags         u32 (bit 2 aliased by cmd kind; see below)
+// 8..24        x, y, w, h    f32[4]
+// 24..32       p0, p1        f32[2]
+// 32..36       rgba          u32
+// 36..40       resource_id   u32
+// 40..48       text_start/len u32[2] -> slice into DisplayList.text_buf
+// ===
 namespace raven;
 
 import std;
@@ -29,6 +40,11 @@ const CMD_IMAGE_SUBRECT:      u32 = 17;
 const CMD_PUSH_CLIP_PATH:     u32 = 18;
 const CMD_MASK_CONTENT_SPLIT: u32 = 19;
 
+// Invariant(display_cmd_flag_bit2): bit 2 (value 4) is shared between
+// DL_FLAG_GRAD_RADIAL (CMD_GRADIENT) and DL_FLAG_SHADOW_CUTOUT (CMD_SHADOW);
+// shim/raven_compositor.h decodes each only inside its matching opcode path.
+// Cost: reading flags without checking DisplayCmd.kind misclassifies radial
+// gradients as shadow cutouts or cutouts as radial gradients.
 const DL_FLAG_FIXED:            u32 = 1;
 const DL_FLAG_RADII4:           u32 = 2;
 const DL_FLAG_GRAD_RADIAL:      u32 = 4;
@@ -285,6 +301,9 @@ fn dl_fabs_f32(v: f32) -> f32 {
     return if v < 0.0 { -v } else { v };
 }
 
+// Defense(corner_radii_clamp): rejects non-finite or non-positive box sizes and
+// scales overlapping corner sums down per CSS Backgrounds & Borders Level 3.
+// Cost: NaN or oversized radii leak into SDF shaders and flip corner math.
 fn dl_clamp_radii(r: CornerRadii, w: f32, h: f32) -> CornerRadii, f32 {
     guard dl_is_finite_f32(w) && dl_is_finite_f32(h) && w > 0.0 && h > 0.0 else {
         return CornerRadii { .. }, 0.0;
@@ -316,6 +335,9 @@ fn dl_radii_is_uniform(r: CornerRadii) -> bool {
         && dl_fabs_f32(r.tl - r.bl) <= 0.01;
 }
 
+// Defense(sideband_overflow): checks max_display_cmds and guards text_buf growth
+// via subtraction (len <= max_text - extra_bytes) before appending sideband.
+// Cost: integer overflow or unbounded growth bypasses RavenLimits memory caps.
 fn dl_reserve_sideband(dl: const DisplayList&, extra_bytes: i64) -> GfxError {
     let max_cmds: i64 = dl.limits.max_display_cmds;
     let max_text: i64 = dl.limits.max_display_text_bytes;

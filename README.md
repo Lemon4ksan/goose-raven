@@ -47,7 +47,7 @@ C API (1,206 functions, 81 enums, 13 POD structs) with a safe 48-byte
 ## Quick start
 
 ```goose
-import raven from "github.com/Lemon4ksan/goose-raven@v0.6.0";
+import raven from "github.com/Lemon4ksan/goose-raven@v0.6.1";
 
 fn main() {
     let cfg = raven::GfxConfig {
