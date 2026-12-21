@@ -2770,6 +2770,83 @@ fn test_svg_clip_path_transparency_and_scale(t: lit::T&) {
     t.assert_true(mg > 150 && mr < 40 && mb < 80, "SVG green shape inside clipPath renders properly");
 }
 
+fn test_svg_rotated_and_clip_path_software_fallback(t: lit::T&) {
+    let cfg = raven::GfxConfig {
+        backend:               raven::GfxBackend.Vulkan,
+        headless:              false,
+        disable_vsync:         true,
+        disable_render_thread: true,
+    };
+    if raven::gfx_init(cfg) != raven::GfxError.Ok {
+        lit::skip(t, "Vulkan backend unavailable for rotated SVG pixel test");
+        return;
+    }
+    defer raven::gfx_shutdown();
+
+    var win, werr = raven::create_canvas_window_ex("SVG Rotated Test", 160, 160, raven::WIN_FLAG_HIDDEN);
+    if werr != raven::GfxError.Ok {
+        lit::skip(t, "Hidden Vulkan window unavailable for rotated SVG pixel test");
+        return;
+    }
+
+    // Matches GitHub navbar .ButtonIcon__jioMke (octicon-triangle-right + transform: rotate(90deg)).
+    // Without CPU pixel registration in tex_src_store, rotated GR_CMD_IMAGE vanishes in gr_soft_raster_cmd.
+    let tri_svg = "<svg width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" xmlns=\"http://www.w3.org/2000/svg\"><path d=\"M6 4l12 8-12 8z\" fill=\"#00cc44\"/></svg>";
+    let clip_svg = "<svg width=\"40\" height=\"40\" viewBox=\"0 0 40 40\" fill=\"none\" xmlns=\"http://www.w3.org/2000/svg\"><g clip-path=\"url(#c0)\"><rect x=\"12\" y=\"12\" width=\"16\" height=\"16\" fill=\"#00cc44\"/></g><defs><clipPath id=\"c0\"><rect width=\"40\" height=\"40\" fill=\"white\"/></clipPath></defs></svg>";
+    let tri_tex = raven::texture_create_svg(tri_svg, 1.0);
+    let clip_tex = raven::texture_create_svg(clip_svg, 1.0);
+    t.assert_true(tri_tex != 0 && clip_tex != 0, "rotated SVG textures created");
+    defer raven::texture_destroy(tri_tex);
+    defer raven::texture_destroy(clip_tex);
+
+    let rot90 = raven::Transform2D {
+        a:  0.0,
+        b:  1.0,
+        c:  -1.0,
+        d:  0.0,
+        tx: 160.0,
+        ty: 0.0,
+    };
+
+    var dl = raven::DisplayList { .. };
+    raven::init_display_list(dl);
+    let _ = raven::dl_push_rect(dl, 0.0, 0.0, 160.0, 160.0, 0.0, 0x0000FFFF);
+    let _ = raven::dl_push_transform(dl, rot90);
+    let _ = raven::dl_push_image(dl, tri_tex, 40.0, 40.0, 80.0, 80.0, 0xFFFFFFFF);
+    let _ = raven::dl_pop_transform(dl);
+    t.assert_true(raven::submit_display_list(win, dl) == raven::GfxError.Ok, "rotated tri submit ok");
+    t.assert_true(raven::gfx_draw_frame(), "rotated tri draw_frame ok");
+
+    var cap: u8[>..] = [];
+    let cw, ch, cok = raven::capture_window_rgba(win, cap);
+    if !cok || cw < 150 || ch < 150 {
+        lit::skip(t, "Rotated SVG Vulkan capture unavailable");
+        return;
+    }
+    let eff = cw / 160.0;
+    let mr, mg, mb, _ = px_at(cap[..], cw, (80.0 * eff) as! i32, (80.0 * eff) as! i32);
+    t.assert_true(mg > 150 && mr < 40 && mb < 80, "rotated SVG triangle renders via software fallback");
+
+    // Rotated SVG with <defs><clipPath> white rect must keep corners transparent.
+    raven::init_display_list(dl);
+    let _ = raven::dl_push_rect(dl, 0.0, 0.0, 160.0, 160.0, 0.0, 0x0000FFFF);
+    let _ = raven::dl_push_transform(dl, rot90);
+    let _ = raven::dl_push_image(dl, clip_tex, 40.0, 40.0, 80.0, 80.0, 0xFFFFFFFF);
+    let _ = raven::dl_pop_transform(dl);
+    t.assert_true(raven::submit_display_list(win, dl) == raven::GfxError.Ok, "rotated clip submit ok");
+    t.assert_true(raven::gfx_draw_frame(), "rotated clip draw_frame ok");
+    let cw2, ch2, cok2 = raven::capture_window_rgba(win, cap);
+    if !cok2 || cw2 < 150 || ch2 < 150 {
+        lit::skip(t, "Rotated clip SVG Vulkan capture unavailable");
+        return;
+    }
+    let eff2 = cw2 / 160.0;
+    let cr, cg, cb, _ = px_at(cap[..], cw2, (46.0 * eff2) as! i32, (46.0 * eff2) as! i32);
+    let mr2, mg2, mb2, _ = px_at(cap[..], cw2, (80.0 * eff2) as! i32, (80.0 * eff2) as! i32);
+    t.assert_true(cb > 200 && cr < 30 && cg < 30, "rotated SVG clipPath corner stays transparent");
+    t.assert_true(mg2 > 150 && mr2 < 40 && mb2 < 80, "rotated SVG clipPath green center renders");
+}
+
 fn main() {
     var runner = lit::new_runner("goose-raven Standalone Bridge Suite", lit::Verbosity.Verbose);
     lit::run_case(runner, "1. DisplayList Primitives & Clear", test_display_list_primitives);
@@ -2792,6 +2869,7 @@ fn main() {
     lit::run_case(runner, "18. Tall Viewport-Clipped & Opacity=1.0 Crisp Layers", test_tall_viewport_clipped_and_noop_layers);
     lit::run_case(runner, "19. HiDPI 2x Layer Crispness", test_hidpi_layer_crispness);
     lit::run_case(runner, "20. SVG ClipPath Transparency & Scale", test_svg_clip_path_transparency_and_scale);
+    lit::run_case(runner, "21. SVG Rotated & ClipPath Software Fallback", test_svg_rotated_and_clip_path_software_fallback);
     let ok = lit::finish(runner);
     assert(ok);
 }
