@@ -2861,11 +2861,176 @@ uint32_t goose_raven_texture_create_image(GrBytesRo encoded) {
     return rid_valid(id) ? (uint32_t)id : 0u;
 }
 
+static int gr_svg_ascii_eq_icase(const uint8_t *a, const char *b, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        uint8_t ca = a[i];
+        uint8_t cb = (uint8_t)b[i];
+        if (ca >= 'A' && ca <= 'Z') { ca = (uint8_t)(ca + 32u); }
+        if (cb >= 'A' && cb <= 'Z') { cb = (uint8_t)(cb + 32u); }
+        if (ca != cb) { return 0; }
+    }
+    return 1;
+}
+
+static int gr_svg_tag_boundary(uint8_t b) {
+    return b == '>' || b == '/' || b == ' ' || b == '\t' || b == '\r' || b == '\n';
+}
+
+static size_t gr_svg_skip_tag(const uint8_t *xml, size_t n, size_t pos, int *self_close) {
+    size_t i = pos + 1u;
+    uint8_t quote = 0u;
+    *self_close = 1;
+    while (i < n) {
+        uint8_t b = xml[i];
+        if (quote != 0u) {
+            if (b == quote) { quote = 0u; }
+        } else if (b == '"' || b == '\'') {
+            quote = b;
+        } else if (b == '>') {
+            *self_close = (i > pos + 1u && xml[i - 1u] == '/');
+            return i + 1u;
+        }
+        i++;
+    }
+    return n;
+}
+
+// Removes `<tag>...</tag>` blocks before calling `Rimage_decode` so unsupported
+// `<clipPath>` and `<mask>` definitions do not rasterize as solid white shapes
+// when sampling the CPU texture cache for rotated/clipped software fallbacks.
+static int gr_svg_strip_tag_blocks(
+    const uint8_t *xml,
+    size_t         n,
+    const char    *tag,
+    size_t         tag_len,
+    uint8_t      **out_buf,
+    size_t        *out_len
+) {
+    int found = 0;
+    for (size_t s = 0; s + tag_len + 1u < n; s++) {
+        if (xml[s] == '<' && gr_svg_ascii_eq_icase(xml + s + 1u, tag, tag_len)
+            && gr_svg_tag_boundary(xml[s + 1u + tag_len]))
+        {
+            found = 1;
+            break;
+        }
+    }
+    if (!found) {
+        return 0;
+    }
+    uint8_t *dst = (uint8_t *)malloc(n);
+    if (!dst) {
+        return -1;
+    }
+    size_t o = 0u;
+    size_t p = 0u;
+    size_t depth = 0u;
+    int stripped = 0;
+    while (p < n) {
+        if (p + 4u <= n && memcmp(xml + p, "<!--", 4u) == 0) {
+            size_t ce = p + 4u;
+            while (ce + 2u < n && !(xml[ce] == '-' && xml[ce + 1u] == '-' && xml[ce + 2u] == '>')) {
+                ce++;
+            }
+            size_t end = (ce + 2u < n) ? (ce + 3u) : n;
+            if (depth == 0u) {
+                memcpy(dst + o, xml + p, end - p);
+                o += end - p;
+            }
+            p = end;
+            continue;
+        }
+        if (xml[p] == '<' && p + tag_len + 2u <= n && xml[p + 1u] == '/'
+            && gr_svg_ascii_eq_icase(xml + p + 2u, tag, tag_len)
+            && (p + tag_len + 2u == n || gr_svg_tag_boundary(xml[p + tag_len + 2u])))
+        {
+            int sc = 0;
+            size_t end = gr_svg_skip_tag(xml, n, p, &sc);
+            if (depth > 0u) {
+                depth--;
+            } else {
+                memcpy(dst + o, xml + p, end - p);
+                o += end - p;
+            }
+            p = end;
+            continue;
+        }
+        if (xml[p] == '<' && p + tag_len + 1u < n
+            && gr_svg_ascii_eq_icase(xml + p + 1u, tag, tag_len)
+            && gr_svg_tag_boundary(xml[p + 1u + tag_len]))
+        {
+            int sc = 0;
+            size_t end = gr_svg_skip_tag(xml, n, p, &sc);
+            if (!sc) {
+                depth++;
+            }
+            stripped = 1;
+            p = end;
+            continue;
+        }
+        if (depth == 0u) {
+            dst[o++] = xml[p];
+        }
+        p++;
+    }
+    if (!stripped) {
+        free(dst);
+        return 0;
+    }
+    *out_buf = dst;
+    *out_len = o;
+    return 1;
+}
+
+static void svg_cache_cpu_pixels(GrRid id, const uint8_t *svg_data, size_t svg_len) {
+    if (svg_len == 0u || svg_len > 16u * 1024u * 1024u) {
+        return;
+    }
+    const uint8_t *cur = svg_data;
+    size_t cur_len = svg_len;
+    uint8_t *tmp1 = NULL;
+    size_t tmp1_len = 0u;
+    uint8_t *tmp2 = NULL;
+    size_t tmp2_len = 0u;
+
+    int r1 = gr_svg_strip_tag_blocks(cur, cur_len, "clipPath", 8u, &tmp1, &tmp1_len);
+    if (r1 < 0) {
+        return;
+    }
+    if (r1 > 0) {
+        cur = tmp1;
+        cur_len = tmp1_len;
+    }
+    int r2 = gr_svg_strip_tag_blocks(cur, cur_len, "mask", 4u, &tmp2, &tmp2_len);
+    if (r2 > 0) {
+        cur = tmp2;
+        cur_len = tmp2_len;
+    }
+    if (r2 >= 0 && cur_len > 0u) {
+        int dec_w = 0;
+        int dec_h = 0;
+        uint8_t *px = g_gfx.api.Rimage_decode(cur, cur_len, &dec_w, &dec_h);
+        if (px) {
+            if (dec_w > 0 && dec_h > 0) {
+                tex_src_store(id, px, (int32_t)dec_w, (int32_t)dec_h);
+            }
+            g_gfx.api.Rpixels_free(px);
+        }
+    }
+    free(tmp2);
+    free(tmp1);
+}
+
 uint32_t goose_raven_texture_create_svg(GrBytesRo svg, float scale) {
     if (!g_gfx.initialized || !svg.data || svg.len <= 0) {
         return 0;
     }
     GrRid id = g_gfx.api.Rtexture_create_from_svg((const char *)svg.data, (size_t)svg.len, scale);
+    if (rid_valid(id)) {
+        // Populate CPU pixel cache so software paths (rotated transforms, rounded
+        // clips, masks, and blended layers) can sample SVG textures.
+        svg_cache_cpu_pixels(id, svg.data, (size_t)svg.len);
+    }
     return rid_valid(id) ? (uint32_t)id : 0u;
 }
 
