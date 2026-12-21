@@ -2865,22 +2865,7 @@ uint32_t goose_raven_texture_create_svg(GrBytesRo svg, float scale) {
     if (!g_gfx.initialized || !svg.data || svg.len <= 0) {
         return 0;
     }
-    GrRid id = GR_R_INVALID_ID;
-    int dec_w = 0;
-    int dec_h = 0;
-    uint8_t *px = g_gfx.api.Rimage_decode(svg.data, (size_t)svg.len, &dec_w, &dec_h);
-    if (px) {
-        if (dec_w > 0 && dec_h > 0) {
-            id = g_gfx.api.Rtexture_create_from_pixels(px, dec_w, dec_h);
-            if (rid_valid(id)) {
-                tex_src_store(id, px, (int32_t)dec_w, (int32_t)dec_h);
-            }
-        }
-        g_gfx.api.Rpixels_free(px);
-    }
-    if (!rid_valid(id)) {
-        id = g_gfx.api.Rtexture_create_from_svg((const char *)svg.data, (size_t)svg.len, scale);
-    }
+    GrRid id = g_gfx.api.Rtexture_create_from_svg((const char *)svg.data, (size_t)svg.len, scale);
     return rid_valid(id) ? (uint32_t)id : 0u;
 }
 
