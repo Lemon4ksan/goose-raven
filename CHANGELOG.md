@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.6.3](https://github.com/Lemon4ksan/goose-raven/compare/v0.6.2...v0.6.3) (2026-12-21)
+
+
+### Bug Fixes
+
+* **svg:** restore CPU pixel cache for rotated and clipped SVGs ([#20](https://github.com/Lemon4ksan/goose-raven/issues/20)) ([658a17e](https://github.com/Lemon4ksan/goose-raven/commit/658a17e87233ad1ee8bd17fb130401a7e9e79a34))
+
 ## [0.6.2](https://github.com/Lemon4ksan/goose-raven/compare/v0.6.1...v0.6.2) (2026-12-21)
 
 
