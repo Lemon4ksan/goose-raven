@@ -2717,6 +2717,59 @@ fn test_hidpi_layer_crispness(t: lit::T&) {
     t.assert_true(r_left < 15 && r_right < 15, "HiDPI 2x layer keeps flanking physical pixels sharp");
 }
 
+fn test_svg_clip_path_transparency_and_scale(t: lit::T&) {
+    let cfg = raven::GfxConfig {
+        backend:               raven::GfxBackend.Vulkan,
+        headless:              false,
+        disable_vsync:         true,
+        disable_render_thread: true,
+    };
+    let ierr = raven::gfx_init(cfg);
+    if ierr != raven::GfxError.Ok {
+        lit::skip(t, "Vulkan backend unavailable for SVG clipPath pixel test");
+        return;
+    }
+    defer raven::gfx_shutdown();
+
+    var win, werr = raven::create_canvas_window_ex("SVG ClipPath Test", 160, 160, raven::WIN_FLAG_HIDDEN);
+    if werr != raven::GfxError.Ok {
+        lit::skip(t, "Hidden Vulkan window unavailable for SVG clipPath pixel test");
+        return;
+    }
+
+    // Matches go.dev/images/gophers/ladder.svg structure: a white <rect> inside <defs><clipPath>.
+    // Rimage_decode painted that clipPath rect as solid white; native Rtexture_create_from_svg
+    // must keep corner pixels transparent while honoring the requested raster scale.
+    let svg = "<svg width=\"40\" height=\"40\" viewBox=\"0 0 40 40\" fill=\"none\" xmlns=\"http://www.w3.org/2000/svg\"><g clip-path=\"url(#c0)\"><rect x=\"12\" y=\"12\" width=\"16\" height=\"16\" fill=\"#00cc44\"/></g><defs><clipPath id=\"c0\"><rect width=\"40\" height=\"40\" fill=\"white\"/></clipPath></defs></svg>";
+    let tex1 = raven::texture_create_svg(svg, 1.0);
+    let tex2 = raven::texture_create_svg(svg, 2.0);
+    t.assert_true(tex1 != 0 && tex2 != 0, "SVG textures created at 1x and 2x scale");
+    let w1, h1, ok1 = raven::texture_size(tex1);
+    let w2, h2, ok2 = raven::texture_size(tex2);
+    t.assert_true(ok1 && ok2 && w1 > 0 && h1 > 0 && w2 >= w1 && h2 >= h1, "SVG 2x texture honors scale >= 1x");
+    defer raven::texture_destroy(tex1);
+    defer raven::texture_destroy(tex2);
+
+    var dl = raven::DisplayList { .. };
+    raven::init_display_list(dl);
+    let _ = raven::dl_push_rect(dl, 0.0, 0.0, 160.0, 160.0, 0.0, 0x0000FFFF);
+    let _ = raven::dl_push_image(dl, tex1, 20.0, 20.0, 80.0, 80.0, 0xFFFFFFFF);
+    t.assert_true(raven::submit_display_list(win, dl) == raven::GfxError.Ok, "SVG submit ok");
+    t.assert_true(raven::gfx_draw_frame(), "SVG draw_frame ok");
+
+    var cap: u8[>..] = [];
+    let cw, ch, cok = raven::capture_window_rgba(win, cap);
+    if !cok || cw < 150 || ch < 150 {
+        lit::skip(t, "SVG Vulkan capture unavailable");
+        return;
+    }
+    let eff = cw / 160.0;
+    let cr, cg, cb, _ = px_at(cap[..], cw, (24.0 * eff) as! i32, (24.0 * eff) as! i32);
+    let mr, mg, mb, _ = px_at(cap[..], cw, (60.0 * eff) as! i32, (60.0 * eff) as! i32);
+    t.assert_true(cb > 200 && cr < 30 && cg < 30, "SVG <defs><clipPath> white rect stays transparent over blue background");
+    t.assert_true(mg > 150 && mr < 40 && mb < 80, "SVG green shape inside clipPath renders properly");
+}
+
 fn main() {
     var runner = lit::new_runner("goose-raven Standalone Bridge Suite", lit::Verbosity.Verbose);
     lit::run_case(runner, "1. DisplayList Primitives & Clear", test_display_list_primitives);
@@ -2738,6 +2791,7 @@ fn main() {
     lit::run_case(runner, "17. v0.6.0 Vulkan Pixel Verification (Conic, ClipPath, Blend, Mask)", test_v060_vulkan_and_null_verification);
     lit::run_case(runner, "18. Tall Viewport-Clipped & Opacity=1.0 Crisp Layers", test_tall_viewport_clipped_and_noop_layers);
     lit::run_case(runner, "19. HiDPI 2x Layer Crispness", test_hidpi_layer_crispness);
+    lit::run_case(runner, "20. SVG ClipPath Transparency & Scale", test_svg_clip_path_transparency_and_scale);
     let ok = lit::finish(runner);
     assert(ok);
 }
