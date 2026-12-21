@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.6.2](https://github.com/Lemon4ksan/goose-raven/compare/v0.6.1...v0.6.2) (2026-12-21)
+
+
+### Bug Fixes
+
+* **svg:** use Rtexture_create_from_svg directly instead of Rimage_decode ([#18](https://github.com/Lemon4ksan/goose-raven/issues/18)) ([f915abf](https://github.com/Lemon4ksan/goose-raven/commit/f915abfd16d666687e2c67275f667a840e632e0f))
+
 ## [0.6.1](https://github.com/Lemon4ksan/goose-raven/compare/v0.6.0...v0.6.1) (2026-12-16)
 
 
