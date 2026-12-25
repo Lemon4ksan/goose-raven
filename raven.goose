@@ -141,6 +141,45 @@ fn gfx_poll_os_events() {
     native_raven_poll_os_events();
 }
 
+fn gfx_wake_up() {
+    guard gfx_is_initialized() else { return; }
+    Rwake_up();
+}
+
+fn gfx_set_vsync(enabled: bool) {
+    guard gfx_is_initialized() else { return; }
+    Rset_vsync(if enabled { 1 } else { 0 });
+}
+
+fn gfx_vsync() -> bool {
+    guard gfx_is_initialized() else { return false; }
+    return Rget_vsync() != 0;
+}
+
+fn gfx_time_s() -> f64 {
+    guard gfx_is_initialized() else { return 0.0; }
+    return Rget_time();
+}
+
+fn gfx_delta_time_s() -> f64 {
+    guard gfx_is_initialized() else { return 0.0; }
+    return Rget_delta_time();
+}
+
+fn window_set_continuous_redraw(win: GfxWindow, enabled: bool) {
+    guard gfx_is_initialized() else { return; }
+    let raw_id = window_raw_id(win);
+    guard raw_id != R_INVALID_ID else { return; }
+    Rwindow_set_continuous_redraw(raw_id, if enabled { 1 } else { 0 });
+}
+
+fn window_is_active(win: GfxWindow) -> bool {
+    guard gfx_is_initialized() else { return false; }
+    let raw_id = window_raw_id(win);
+    guard raw_id != R_INVALID_ID else { return false; }
+    return Rwindow_is_active(raw_id) != 0;
+}
+
 fn gfx_quit(exit_code: i32) {
     native_raven_quit(exit_code);
 }

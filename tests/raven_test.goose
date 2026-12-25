@@ -2847,6 +2847,232 @@ fn test_svg_rotated_and_clip_path_software_fallback(t: lit::T&) {
     t.assert_true(mg2 > 150 && mr2 < 40 && mb2 < 80, "rotated SVG clipPath green center renders");
 }
 
+fn test_v070_interactivity_uninit_and_null_events(t: lit::T&) {
+    let dummy = raven::GfxWindow { .. };
+    var tev = raven::GfxTouchEvent { .. };
+    var gev = raven::GfxGestureEvent { .. };
+    t.assert_true(
+        raven::window_set_scroll_offset(dummy, 0.0, 10.0) == raven::GfxError.NotInitialized,
+        "scroll offset rejects uninitialized",
+    );
+    t.assert_true(raven::window_refresh_hz(dummy) == 0.0, "refresh hz 0 uninitialized");
+    t.assert_true(!raven::poll_touch_event(tev), "poll_touch_event false uninitialized");
+    t.assert_true(!raven::poll_gesture_event(gev), "poll_gesture_event false uninitialized");
+    t.assert_true(!raven::gfx_vsync(), "gfx_vsync false uninitialized");
+    t.assert_true(raven::gfx_time_s() == 0.0, "gfx_time_s 0 uninitialized");
+    t.assert_true(!raven::window_is_active(dummy), "window_is_active false uninitialized");
+    raven::gfx_wake_up();
+    raven::gfx_set_vsync(false);
+    raven::window_set_continuous_redraw(dummy, true);
+    raven::window_set_touch_events(dummy, true);
+    raven::window_set_gesture_events(dummy, true);
+
+    t.assert_true(
+        raven::gfx_event_kind_from_u32(10) == raven::GfxEventKind.MouseEnter,
+        "event kind 10 is MouseEnter",
+    );
+    t.assert_true(
+        raven::gfx_event_kind_from_u32(11) == raven::GfxEventKind.MouseLeave,
+        "event kind 11 is MouseLeave",
+    );
+    t.assert_true(
+        raven::gfx_event_kind_from_u32(12) == raven::GfxEventKind.FocusGained,
+        "event kind 12 is FocusGained",
+    );
+    t.assert_true(
+        raven::gfx_event_kind_from_u32(13) == raven::GfxEventKind.FocusLost,
+        "event kind 13 is FocusLost",
+    );
+
+    let cfg = raven::GfxConfig {
+        backend:               raven::GfxBackend.Null,
+        headless:              true,
+        disable_vsync:         true,
+        disable_render_thread: true,
+    };
+    if raven::gfx_init(cfg) != raven::GfxError.Ok {
+        lit::skip(t, "Raven shared library unavailable for v0.7.0 null tests");
+        return;
+    }
+    defer raven::gfx_shutdown();
+
+    var win, werr = raven::create_canvas_window("Interactivity v0.7.0", 320, 240);
+    t.assert_true(werr == raven::GfxError.Ok, "create null canvas window");
+    defer raven::destroy_window(win);
+
+    // Extra Raven-supported cursors.
+    raven::set_cursor(win, raven::GfxCursor.Crosshair);
+    raven::set_cursor(win, raven::GfxCursor.ResizeNWSE);
+    raven::set_cursor(win, raven::GfxCursor.ResizeNESW);
+    raven::set_cursor(win, raven::GfxCursor.Move);
+    raven::set_cursor(win, raven::GfxCursor.NotAllowed);
+    raven::set_cursor(win, raven::GfxCursor.None);
+    raven::set_cursor(win, raven::GfxCursor.Arrow);
+
+    // Vsync, timing, continuous redraw, refresh hz, wake-up.
+    raven::gfx_set_vsync(false);
+    t.assert_true(!raven::gfx_vsync(), "gfx_set_vsync(false) reflected");
+    raven::gfx_set_vsync(true);
+    t.assert_true(raven::gfx_vsync(), "gfx_set_vsync(true) reflected");
+    raven::window_set_continuous_redraw(win, true);
+    raven::window_set_continuous_redraw(win, false);
+    raven::gfx_wake_up();
+    t.assert_true(raven::gfx_time_s() >= 0.0, "gfx_time_s non-negative");
+    t.assert_true(raven::gfx_delta_time_s() >= 0.0, "gfx_delta_time_s non-negative");
+    t.assert_true(raven::window_refresh_hz(win) >= 0.0, "window_refresh_hz non-negative");
+    let _ = raven::window_is_active(win);
+
+    // Scroll offset validation.
+    let nan = binary::f32_of_bits(0x7FC00000);
+    t.assert_true(
+        raven::window_set_scroll_offset(win, nan, 0.0) == raven::GfxError.InvalidArg,
+        "NaN scroll_x rejected",
+    );
+    t.assert_true(
+        raven::window_set_scroll_offset(win, 0.0, nan) == raven::GfxError.InvalidArg,
+        "NaN scroll_y rejected",
+    );
+    t.assert_true(
+        raven::window_set_scroll_offset(dummy, 0.0, 0.0) == raven::GfxError.InvalidArg,
+        "invalid handle scroll rejected",
+    );
+    t.assert_true(
+        raven::window_set_scroll_offset(win, 0.0, -24.0) == raven::GfxError.Ok,
+        "valid scroll offset ok",
+    );
+
+    // Drain any initial events before testing touch and gesture injection.
+    t.assert_true(raven::gfx_draw_frame(), "initial frame ok");
+    while raven::poll_touch_event(tev) {}
+    while raven::poll_gesture_event(gev) {}
+
+    let raw_win = raven::window_raw_id(win);
+    raven::window_set_touch_events(win, true, true);
+    raven::Rwindow_inject_touch(raw_win, 7, raven::R_TOUCH_DOWN, 40.0, 60.0);
+    raven::Rwindow_inject_touch(raw_win, 7, raven::R_TOUCH_MOVE, 52.0, 76.0);
+    raven::Rwindow_inject_touch(raw_win, 7, raven::R_TOUCH_UP, 52.0, 76.0);
+    t.assert_true(raven::gfx_draw_frame(), "touch frame ok");
+
+    var touch_seen = 0;
+    var touch_down_ok = false;
+    var touch_up_ok = false;
+    while raven::poll_touch_event(tev) {
+        touch_seen += 1;
+        if tev.phase == raven::TouchPhase.Down && tev.finger_id == 7 {
+            touch_down_ok = tev.x >= 39.5 && tev.x <= 40.5 && tev.y >= 59.5 && tev.y <= 60.5;
+        }
+        if tev.phase == raven::TouchPhase.Up && tev.finger_id == 7 {
+            touch_up_ok = true;
+        }
+    }
+    t.assert_true(touch_seen >= 3 && touch_down_ok && touch_up_ok, "touch down/move/up delivered");
+
+    // Disable touch callbacks and confirm no further touch events arrive.
+    raven::window_set_touch_events(win, false);
+    raven::Rwindow_inject_touch(raw_win, 8, raven::R_TOUCH_DOWN, 20.0, 20.0);
+    raven::Rwindow_inject_touch(raw_win, 8, raven::R_TOUCH_UP, 20.0, 20.0);
+    t.assert_true(raven::gfx_draw_frame(), "touch disabled frame ok");
+    t.assert_true(!raven::poll_touch_event(tev), "disabled touch emits nothing");
+
+    // Trackpad pinch gesture delivery.
+    raven::window_set_gesture_events(win, true, true);
+    raven::Rwindow_inject_trackpad_gesture(
+        raw_win, raven::R_GESTURE_PINCH, raven::R_GESTURE_BEGIN, 100.0, 80.0, 1.0, 0.0, 0.0, 0.0, 2,
+    );
+    raven::Rwindow_inject_trackpad_gesture(
+        raw_win, raven::R_GESTURE_PINCH, raven::R_GESTURE_UPDATE, 100.0, 80.0, 1.25, 5.0, 4.0, -3.0, 2,
+    );
+    raven::Rwindow_inject_trackpad_gesture(
+        raw_win, raven::R_GESTURE_PINCH, raven::R_GESTURE_END, 100.0, 80.0, 1.0, 0.0, 0.0, 0.0, 2,
+    );
+    t.assert_true(raven::gfx_draw_frame(), "gesture frame ok");
+
+    var g_seen = 0;
+    var g_upd_ok = false;
+    while raven::poll_gesture_event(gev) {
+        g_seen += 1;
+        if gev.phase == raven::GesturePhase.Update {
+            g_upd_ok = gev.kind == raven::GestureKind.Pinch
+                && gev.device == raven::GestureDevice.Trackpad
+                && gev.scale_delta >= 1.2 && gev.scale_delta <= 1.3
+                && gev.pan_x >= 3.5 && gev.pan_x <= 4.5
+                && gev.pan_y <= -2.5 && gev.pan_y >= -3.5
+                && gev.fingers == 2;
+        }
+    }
+    t.assert_true(g_seen >= 3 && g_upd_ok, "trackpad pinch begin/update/end delivered");
+}
+
+fn test_v070_retained_scroll_offset_pixels(t: lit::T&) {
+    let cfg = raven::GfxConfig {
+        backend:               raven::GfxBackend.Vulkan,
+        headless:              false,
+        disable_vsync:         true,
+        disable_render_thread: true,
+    };
+    if raven::gfx_init(cfg) != raven::GfxError.Ok {
+        lit::skip(t, "Vulkan backend unavailable for retained scroll pixel test");
+        return;
+    }
+    defer raven::gfx_shutdown();
+
+    var win, werr = raven::create_canvas_window_ex("Scroll Offset Test", 160, 160, raven::WIN_FLAG_HIDDEN);
+    if werr != raven::GfxError.Ok {
+        lit::skip(t, "Hidden Vulkan window unavailable for retained scroll pixel test");
+        return;
+    }
+    defer raven::destroy_window(win);
+
+    // Blue background (fixed), green content square at y=[60..100], red chrome bar at y=[0..20] (fixed).
+    var dl = raven::DisplayList { .. };
+    raven::init_display_list(dl);
+    let _ = raven::dl_push_cmd(dl, raven::DisplayCmd {
+        kind:  raven::CMD_RECT,
+        flags: raven::DL_FLAG_FIXED,
+        x:     0.0, y: 0.0, w: 160.0, h: 160.0,
+        rgba:  0x0000FFFF,
+    });
+    let _ = raven::dl_push_rect(dl, 40.0, 60.0, 40.0, 40.0, 0.0, 0x00FF00FF);
+    let _ = raven::dl_push_cmd(dl, raven::DisplayCmd {
+        kind:  raven::CMD_RECT,
+        flags: raven::DL_FLAG_FIXED,
+        x:     0.0, y: 0.0, w: 160.0, h: 20.0,
+        rgba:  0xFF0000FF,
+    });
+    t.assert_true(raven::submit_display_list(win, dl) == raven::GfxError.Ok, "submit scroll DL ok");
+    t.assert_true(raven::gfx_draw_frame(), "initial scroll frame ok");
+
+    // Shift non-fixed content by (+20, +40) without resubmitting the DisplayList.
+    t.assert_true(raven::window_set_scroll_offset(win, 20.0, 40.0) == raven::GfxError.Ok, "set scroll offset ok");
+    t.assert_true(raven::gfx_draw_frame(), "shifted scroll frame ok");
+
+    var cap: u8[>..] = [];
+    let cw, ch, cok = raven::capture_window_rgba(win, cap);
+    if !cok || cw < 150 || ch < 150 {
+        lit::skip(t, "Scroll offset Vulkan capture unavailable");
+        return;
+    }
+    let eff = cw / 160.0;
+    let rr, rg, rb, _ = px_at(cap[..], cw, (10.0 * eff) as! i32, (10.0 * eff) as! i32);
+    let or_, og_, ob_, _ = px_at(cap[..], cw, (50.0 * eff) as! i32, (70.0 * eff) as! i32);
+    let nr, ng, nb, _ = px_at(cap[..], cw, (80.0 * eff) as! i32, (120.0 * eff) as! i32);
+    t.assert_true(rr > 200 && rg < 30 && rb < 30, "DL_FLAG_FIXED header stays at y=10");
+    t.assert_true(ob_ > 200 && or_ < 30 && og_ < 30, "original green slot is now blue after shift");
+    t.assert_true(ng > 200 && nr < 30 && nb < 30, "non-fixed rect shifted to (80, 120)");
+
+    // Resubmitting DisplayList resets retained scroll offset to (0, 0).
+    t.assert_true(raven::submit_display_list(win, dl) == raven::GfxError.Ok, "resubmit scroll DL ok");
+    t.assert_true(raven::gfx_draw_frame(), "reset scroll frame ok");
+    let cw2, ch2, cok2 = raven::capture_window_rgba(win, cap);
+    if !cok2 || cw2 < 150 || ch2 < 150 {
+        lit::skip(t, "Scroll reset Vulkan capture unavailable");
+        return;
+    }
+    let eff2 = cw2 / 160.0;
+    let xr, xg, xb, _ = px_at(cap[..], cw2, (50.0 * eff2) as! i32, (70.0 * eff2) as! i32);
+    t.assert_true(xg > 200 && xr < 30 && xb < 30, "resubmit resets scroll offset back to (0, 0)");
+}
+
 fn main() {
     var runner = lit::new_runner("goose-raven Standalone Bridge Suite", lit::Verbosity.Verbose);
     lit::run_case(runner, "1. DisplayList Primitives & Clear", test_display_list_primitives);
@@ -2870,6 +3096,8 @@ fn main() {
     lit::run_case(runner, "19. HiDPI 2x Layer Crispness", test_hidpi_layer_crispness);
     lit::run_case(runner, "20. SVG ClipPath Transparency & Scale", test_svg_clip_path_transparency_and_scale);
     lit::run_case(runner, "21. SVG Rotated & ClipPath Software Fallback", test_svg_rotated_and_clip_path_software_fallback);
+    lit::run_case(runner, "22. v0.7.0 Interactivity, Cursors, Touch & Gestures", test_v070_interactivity_uninit_and_null_events);
+    lit::run_case(runner, "23. v0.7.0 Retained Scroll Offset & DL_FLAG_FIXED", test_v070_retained_scroll_offset_pixels);
     let ok = lit::finish(runner);
     assert(ok);
 }
