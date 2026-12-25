@@ -109,6 +109,46 @@ _Static_assert(offsetof(GrGfxEvent, kind) == 0, "GrGfxEvent.kind offset");
 _Static_assert(offsetof(GrGfxEvent, window_handle) == 4, "GrGfxEvent.window_handle offset");
 _Static_assert(offsetof(GrGfxEvent, clicks_or_flags) == 36, "GrGfxEvent.clicks_or_flags offset");
 
+typedef struct {
+    uint32_t phase;
+    uint32_t window_handle;
+    int32_t  finger_id;
+    float    x;
+    float    y;
+    float    pressure;
+    float    width;
+    float    height;
+    int32_t  count;
+    uint32_t modifiers;
+} GrGfxTouchEvent;
+
+_Static_assert(sizeof(GrGfxTouchEvent) == 40, "GrGfxTouchEvent must match 40-byte Goose layout");
+_Static_assert(offsetof(GrGfxTouchEvent, finger_id) == 8, "GrGfxTouchEvent.finger_id offset");
+_Static_assert(offsetof(GrGfxTouchEvent, modifiers) == 36, "GrGfxTouchEvent.modifiers offset");
+
+typedef struct {
+    uint32_t phase;
+    uint32_t kind;
+    uint32_t device;
+    uint32_t window_handle;
+    float    x;
+    float    y;
+    float    scale;
+    float    scale_delta;
+    float    pan_x;
+    float    pan_y;
+    float    total_x;
+    float    total_y;
+    float    rotation;
+    float    rotation_delta;
+    int32_t  fingers;
+    int32_t  cancelled;
+} GrGfxGestureEvent;
+
+_Static_assert(sizeof(GrGfxGestureEvent) == 64, "GrGfxGestureEvent must match 64-byte Goose layout");
+_Static_assert(offsetof(GrGfxGestureEvent, scale) == 24, "GrGfxGestureEvent.scale offset");
+_Static_assert(offsetof(GrGfxGestureEvent, cancelled) == 60, "GrGfxGestureEvent.cancelled offset");
+
 // DisplayCmd kinds matching display_list.goose.
 enum {
     GR_CMD_RECT           = 1,
@@ -221,7 +261,38 @@ enum {
     GR_EV_MOUSE_WHEEL = 6,
     GR_EV_KEY_DOWN    = 7,
     GR_EV_KEY_UP      = 8,
-    GR_EV_TEXT_INPUT  = 9
+    GR_EV_TEXT_INPUT   = 9,
+    GR_EV_MOUSE_ENTER  = 10,
+    GR_EV_MOUSE_LEAVE  = 11,
+    GR_EV_FOCUS_GAINED = 12,
+    GR_EV_FOCUS_LOST   = 13
+};
+
+enum {
+    GR_TOUCH_EV_NONE   = 0,
+    GR_TOUCH_EV_DOWN   = 1,
+    GR_TOUCH_EV_MOVE   = 2,
+    GR_TOUCH_EV_UP     = 3,
+    GR_TOUCH_EV_CANCEL = 4
+};
+
+enum {
+    GR_GESTURE_EV_NONE   = 0,
+    GR_GESTURE_EV_BEGIN  = 1,
+    GR_GESTURE_EV_UPDATE = 2,
+    GR_GESTURE_EV_END    = 3
+};
+
+enum {
+    GR_GESTURE_EV_KIND_NONE  = 0,
+    GR_GESTURE_EV_KIND_PINCH = 1,
+    GR_GESTURE_EV_KIND_SWIPE = 2
+};
+
+enum {
+    GR_GESTURE_EV_DEV_NONE        = 0,
+    GR_GESTURE_EV_DEV_TOUCHSCREEN = 1,
+    GR_GESTURE_EV_DEV_TRACKPAD    = 2
 };
 
 // ============================================================================
@@ -255,11 +326,40 @@ enum {
 };
 
 enum {
-    GR_R_CURSOR_ARROW    = 0x00B0,
-    GR_R_CURSOR_IBEAM    = 0x00B1,
-    GR_R_CURSOR_HAND     = 0x00B2,
-    GR_R_CURSOR_RESIZE_H = 0x00B4,
-    GR_R_CURSOR_RESIZE_V = 0x00B5
+    GR_R_CURSOR_ARROW       = 0x00B0,
+    GR_R_CURSOR_IBEAM       = 0x00B1,
+    GR_R_CURSOR_HAND        = 0x00B2,
+    GR_R_CURSOR_CROSSHAIR   = 0x00B3,
+    GR_R_CURSOR_RESIZE_H    = 0x00B4,
+    GR_R_CURSOR_RESIZE_V    = 0x00B5,
+    GR_R_CURSOR_RESIZE_NWSE = 0x00B6,
+    GR_R_CURSOR_RESIZE_NESW = 0x00B7,
+    GR_R_CURSOR_MOVE        = 0x00B8,
+    GR_R_CURSOR_NOT_ALLOWED = 0x00B9,
+    GR_R_CURSOR_NONE        = 0x00BA
+};
+
+enum {
+    GR_R_TOUCH_DOWN   = 0x0490,
+    GR_R_TOUCH_MOVE   = 0x0491,
+    GR_R_TOUCH_UP     = 0x0492,
+    GR_R_TOUCH_CANCEL = 0x0493
+};
+
+enum {
+    GR_R_GESTURE_BEGIN  = 0x04B0,
+    GR_R_GESTURE_UPDATE = 0x04B1,
+    GR_R_GESTURE_END    = 0x04B2
+};
+
+enum {
+    GR_R_GESTURE_PINCH = 0x04C0,
+    GR_R_GESTURE_SWIPE = 0x04C1
+};
+
+enum {
+    GR_R_GESTURE_DEVICE_TOUCHSCREEN = 0x04D0,
+    GR_R_GESTURE_DEVICE_TRACKPAD    = 0x04D1
 };
 
 enum {
@@ -346,9 +446,42 @@ typedef struct {
     float press;
 } GrRShaderLook;
 
+typedef struct {
+    int     phase;
+    GrRid   window;
+    GrRid   target;
+    int     id;
+    float   x, y;
+    float   local_x, local_y;
+    float   pressure;
+    float   width, height;
+    int     count;
+    GrRuint modifiers;
+} GrRTouchEvent;
+
+typedef struct {
+    int   phase;
+    GrRid window;
+    GrRid target;
+    float x, y;
+    float local_x, local_y;
+    float scale;
+    float scale_delta;
+    float pan_x, pan_y;
+    float rotation;
+    int   kind;
+    int   device;
+    int   fingers;
+    float total_x, total_y;
+    float rotation_delta;
+    int   cancelled;
+} GrRGestureEvent;
+
 #ifdef GOOSE_RAVEN_ABI_CHECK
 typedef RInitDesc             RavenInitDescArg;
 typedef REvent                RavenEventArg;
+typedef RTouchEvent           RavenTouchEventArg;
+typedef RGestureEvent         RavenGestureEventArg;
 typedef RNativeWindow         RavenNativeWindowArg;
 typedef RShaderLook           RavenShaderLookArg;
 typedef RBackend              RavenBackendArg;
@@ -360,6 +493,8 @@ typedef RCursor               RavenCursorArg;
 typedef RWindowCloseCallback  RavenCloseCb;
 typedef RWindowResizeCallback RavenResizeCb;
 typedef RWidgetEventCallback  RavenWidgetEventCb;
+typedef RTouchCallback        RavenTouchCb;
+typedef RGestureCallback      RavenGestureCb;
 typedef RWidgetDestroyCallback RavenWidgetDestroyCb;
 typedef RActionCallback        RavenActionCb;
 typedef RTimerCallback         RavenTimerCb;
@@ -371,6 +506,8 @@ typedef RMeasureCallback      RavenMeasureCb;
 #else
 typedef GrRInitDesc        RavenInitDescArg;
 typedef GrREvent           RavenEventArg;
+typedef GrRTouchEvent      RavenTouchEventArg;
+typedef GrRGestureEvent    RavenGestureEventArg;
 typedef GrRNativeWindow    RavenNativeWindowArg;
 typedef GrRShaderLook      RavenShaderLookArg;
 typedef int                   RavenBackendArg;
@@ -382,6 +519,8 @@ typedef int                   RavenCursorArg;
 typedef int  (*RavenCloseCb)(GrRid window, void *user_data);
 typedef void (*RavenResizeCb)(GrRid window, int width, int height, void *user_data);
 typedef int  (*RavenWidgetEventCb)(GrRid widget, const RavenEventArg *event, void *user_data);
+typedef int  (*RavenTouchCb)(GrRid widget, const RavenTouchEventArg *event, void *user_data);
+typedef int  (*RavenGestureCb)(GrRid widget, const RavenGestureEventArg *event, void *user_data);
 typedef void (*RavenWidgetDestroyCb)(GrRid widget, void *user_data);
 typedef void (*RavenActionCb)(GrRid sender, const char *action, void *user_data);
 typedef void (*RavenTimerCb)(GrRid timer, void *user_data);
@@ -444,6 +583,8 @@ typedef struct {
     void        (*Rwidget_focus)(GrRid widget);
     void        (*Rwidget_set_cursor)(GrRid widget, RavenCursorArg cursor);
     void        (*Rwidget_set_event_callback)(GrRid widget, RavenWidgetEventCb cb, void *user_data);
+    void        (*Rwidget_set_touch_callback)(GrRid widget, RavenTouchCb cb, void *user_data);
+    void        (*Rwidget_set_gesture_callback)(GrRid widget, RavenGestureCb cb, void *user_data);
     void        (*Rwidget_set_destroy_callback)(GrRid widget, RavenWidgetDestroyCb cb, void *user_data);
 
     // Custom Draw & Shaders (19)
@@ -511,8 +652,31 @@ _Static_assert((int)GR_R_WINDOW_CUSTOM_HEADER == (int)R_WINDOW_CUSTOM_HEADER, "R
 _Static_assert((int)GR_R_CURSOR_ARROW == (int)R_CURSOR_ARROW, "R_CURSOR_ARROW mismatch");
 _Static_assert((int)GR_R_CURSOR_IBEAM == (int)R_CURSOR_IBEAM, "R_CURSOR_IBEAM mismatch");
 _Static_assert((int)GR_R_CURSOR_HAND == (int)R_CURSOR_HAND, "R_CURSOR_HAND mismatch");
+_Static_assert((int)GR_R_CURSOR_CROSSHAIR == (int)R_CURSOR_CROSSHAIR, "R_CURSOR_CROSSHAIR mismatch");
 _Static_assert((int)GR_R_CURSOR_RESIZE_H == (int)R_CURSOR_RESIZE_H, "R_CURSOR_RESIZE_H mismatch");
 _Static_assert((int)GR_R_CURSOR_RESIZE_V == (int)R_CURSOR_RESIZE_V, "R_CURSOR_RESIZE_V mismatch");
+_Static_assert((int)GR_R_CURSOR_RESIZE_NWSE == (int)R_CURSOR_RESIZE_NWSE, "R_CURSOR_RESIZE_NWSE mismatch");
+_Static_assert((int)GR_R_CURSOR_RESIZE_NESW == (int)R_CURSOR_RESIZE_NESW, "R_CURSOR_RESIZE_NESW mismatch");
+_Static_assert((int)GR_R_CURSOR_MOVE == (int)R_CURSOR_MOVE, "R_CURSOR_MOVE mismatch");
+_Static_assert((int)GR_R_CURSOR_NOT_ALLOWED == (int)R_CURSOR_NOT_ALLOWED, "R_CURSOR_NOT_ALLOWED mismatch");
+_Static_assert((int)GR_R_CURSOR_NONE == (int)R_CURSOR_NONE, "R_CURSOR_NONE mismatch");
+_Static_assert((int)GR_R_TOUCH_DOWN == (int)R_TOUCH_DOWN, "R_TOUCH_DOWN mismatch");
+_Static_assert((int)GR_R_TOUCH_MOVE == (int)R_TOUCH_MOVE, "R_TOUCH_MOVE mismatch");
+_Static_assert((int)GR_R_TOUCH_UP == (int)R_TOUCH_UP, "R_TOUCH_UP mismatch");
+_Static_assert((int)GR_R_TOUCH_CANCEL == (int)R_TOUCH_CANCEL, "R_TOUCH_CANCEL mismatch");
+_Static_assert((int)GR_R_GESTURE_BEGIN == (int)R_GESTURE_BEGIN, "R_GESTURE_BEGIN mismatch");
+_Static_assert((int)GR_R_GESTURE_UPDATE == (int)R_GESTURE_UPDATE, "R_GESTURE_UPDATE mismatch");
+_Static_assert((int)GR_R_GESTURE_END == (int)R_GESTURE_END, "R_GESTURE_END mismatch");
+_Static_assert((int)GR_R_GESTURE_PINCH == (int)R_GESTURE_PINCH, "R_GESTURE_PINCH mismatch");
+_Static_assert((int)GR_R_GESTURE_SWIPE == (int)R_GESTURE_SWIPE, "R_GESTURE_SWIPE mismatch");
+_Static_assert((int)GR_R_GESTURE_DEVICE_TOUCHSCREEN == (int)R_GESTURE_DEVICE_TOUCHSCREEN, "R_GESTURE_DEVICE_TOUCHSCREEN mismatch");
+_Static_assert((int)GR_R_GESTURE_DEVICE_TRACKPAD == (int)R_GESTURE_DEVICE_TRACKPAD, "R_GESTURE_DEVICE_TRACKPAD mismatch");
+_Static_assert(sizeof(GrRTouchEvent) == sizeof(RTouchEvent), "RTouchEvent size mismatch");
+_Static_assert(offsetof(GrRTouchEvent, pressure) == offsetof(RTouchEvent, pressure), "RTouchEvent.pressure offset");
+_Static_assert(offsetof(GrRTouchEvent, modifiers) == offsetof(RTouchEvent, modifiers), "RTouchEvent.modifiers offset");
+_Static_assert(sizeof(GrRGestureEvent) == sizeof(RGestureEvent), "RGestureEvent size mismatch");
+_Static_assert(offsetof(GrRGestureEvent, scale) == offsetof(RGestureEvent, scale), "RGestureEvent.scale offset");
+_Static_assert(offsetof(GrRGestureEvent, cancelled) == offsetof(RGestureEvent, cancelled), "RGestureEvent.cancelled offset");
 _Static_assert((int)GR_R_MOD_SHIFT == (int)R_MOD_SHIFT, "R_MOD_SHIFT mismatch");
 _Static_assert((int)GR_R_MOD_CTRL == (int)R_MOD_CTRL, "R_MOD_CTRL mismatch");
 _Static_assert((int)GR_R_MOD_ALT == (int)R_MOD_ALT, "R_MOD_ALT mismatch");
@@ -530,9 +694,13 @@ _Static_assert((int)GR_R_EVENT_MOUSE_MOVE == (int)R_EVENT_MOUSE_MOVE, "R_EVENT_M
 _Static_assert((int)GR_R_EVENT_MOUSE_DOWN == (int)R_EVENT_MOUSE_DOWN, "R_EVENT_MOUSE_DOWN mismatch");
 _Static_assert((int)GR_R_EVENT_MOUSE_UP == (int)R_EVENT_MOUSE_UP, "R_EVENT_MOUSE_UP mismatch");
 _Static_assert((int)GR_R_EVENT_MOUSE_WHEEL == (int)R_EVENT_MOUSE_WHEEL, "R_EVENT_MOUSE_WHEEL mismatch");
+_Static_assert((int)GR_R_EVENT_MOUSE_ENTER == (int)R_EVENT_MOUSE_ENTER, "R_EVENT_MOUSE_ENTER mismatch");
+_Static_assert((int)GR_R_EVENT_MOUSE_LEAVE == (int)R_EVENT_MOUSE_LEAVE, "R_EVENT_MOUSE_LEAVE mismatch");
 _Static_assert((int)GR_R_EVENT_KEY_DOWN == (int)R_EVENT_KEY_DOWN, "R_EVENT_KEY_DOWN mismatch");
 _Static_assert((int)GR_R_EVENT_KEY_UP == (int)R_EVENT_KEY_UP, "R_EVENT_KEY_UP mismatch");
 _Static_assert((int)GR_R_EVENT_TEXT == (int)R_EVENT_TEXT, "R_EVENT_TEXT mismatch");
+_Static_assert((int)GR_R_EVENT_FOCUS_GAINED == (int)R_EVENT_FOCUS_GAINED, "R_EVENT_FOCUS_GAINED mismatch");
+_Static_assert((int)GR_R_EVENT_FOCUS_LOST == (int)R_EVENT_FOCUS_LOST, "R_EVENT_FOCUS_LOST mismatch");
 _Static_assert(sizeof(GrRInitDesc) == sizeof(RInitDesc), "RInitDesc size mismatch");
 _Static_assert(offsetof(GrRInitDesc, headless) == offsetof(RInitDesc, headless), "RInitDesc.headless offset");
 _Static_assert(offsetof(GrRInitDesc, ui_scale) == offsetof(RInitDesc, ui_scale), "RInitDesc.ui_scale offset");
@@ -587,6 +755,8 @@ static void gr_verify_raven_abi_signatures(GrRavenApi *a) {
     a->Rwidget_focus = Rwidget_focus;
     a->Rwidget_set_cursor = Rwidget_set_cursor;
     a->Rwidget_set_event_callback = Rwidget_set_event_callback;
+    a->Rwidget_set_touch_callback = Rwidget_set_touch_callback;
+    a->Rwidget_set_gesture_callback = Rwidget_set_gesture_callback;
     a->Rwidget_set_destroy_callback = Rwidget_set_destroy_callback;
     a->Raction_bind = Raction_bind;
     a->Rtimer_create = Rtimer_create;
@@ -642,6 +812,8 @@ static void gr_verify_raven_abi_signatures(GrRavenApi *a) {
 
 #define GR_MAX_WINDOWS        16
 #define GR_EVENT_RING_CAP     1024
+#define GR_TOUCH_RING_CAP     256
+#define GR_GESTURE_RING_CAP   256
 #define GR_ACTION_RING_CAP    256
 #define GR_ACTION_NAME_MAX    128
 #define GR_TIMER_RING_CAP     256
@@ -796,7 +968,13 @@ typedef struct {
     float            last_canvas_w;
     float            last_canvas_h;
     float            last_canvas_scale;
+    float            scroll_x;
+    float            scroll_y;
     uint32_t         clear_rgba;
+    int              touch_events_enabled;
+    int              touch_consume;
+    int              gesture_events_enabled;
+    int              gesture_consume;
 } GrWindowSlot;
 
 // Quirk(single_thread_global): g_gfx, g_lib_gen, and g_slot_gen have no mutex
@@ -812,10 +990,16 @@ static struct {
 #endif
     GrRavenApi    api;
     GrWindowSlot  windows[GR_MAX_WINDOWS];
-    GrGfxEvent    ev_ring[GR_EVENT_RING_CAP];
-    uint32_t         ev_head;
-    uint32_t         ev_count;
-    uint32_t         ev_dropped;
+    GrGfxEvent        ev_ring[GR_EVENT_RING_CAP];
+    uint32_t          ev_head;
+    uint32_t          ev_count;
+    uint32_t          ev_dropped;
+    GrGfxTouchEvent   touch_ring[GR_TOUCH_RING_CAP];
+    uint32_t          touch_head;
+    uint32_t          touch_count;
+    GrGfxGestureEvent gesture_ring[GR_GESTURE_RING_CAP];
+    uint32_t          gesture_head;
+    uint32_t          gesture_count;
     GrQueuedAction   act_ring[GR_ACTION_RING_CAP];
     uint32_t         act_head;
     uint32_t         act_count;
@@ -1162,6 +1346,8 @@ static int resolve_all_symbols(void) {
     LOAD_SYM(Rwidget_focus);
     LOAD_SYM(Rwidget_set_cursor);
     LOAD_SYM(Rwidget_set_event_callback);
+    LOAD_SYM(Rwidget_set_touch_callback);
+    LOAD_SYM(Rwidget_set_gesture_callback);
     LOAD_SYM(Rwidget_set_destroy_callback);
 
     LOAD_SYM(Rcustom_set_paint_callback);
@@ -1295,6 +1481,26 @@ static void push_event(GrGfxEvent ev) {
     g_gfx.ev_ring[tail] = ev;
 }
 
+static void push_touch_event(GrGfxTouchEvent ev) {
+    if (g_gfx.touch_count == GR_TOUCH_RING_CAP) {
+        g_gfx.touch_head = (g_gfx.touch_head + 1u) % GR_TOUCH_RING_CAP;
+    } else {
+        g_gfx.touch_count++;
+    }
+    uint32_t tail = (g_gfx.touch_head + g_gfx.touch_count - 1u) % GR_TOUCH_RING_CAP;
+    g_gfx.touch_ring[tail] = ev;
+}
+
+static void push_gesture_event(GrGfxGestureEvent ev) {
+    if (g_gfx.gesture_count == GR_GESTURE_RING_CAP) {
+        g_gfx.gesture_head = (g_gfx.gesture_head + 1u) % GR_GESTURE_RING_CAP;
+    } else {
+        g_gfx.gesture_count++;
+    }
+    uint32_t tail = (g_gfx.gesture_head + g_gfx.gesture_count - 1u) % GR_GESTURE_RING_CAP;
+    g_gfx.gesture_ring[tail] = ev;
+}
+
 static void free_slot_buffers(GrWindowSlot *slot) {
     free(slot->cmds);
     free(slot->text_buf);
@@ -1315,7 +1521,13 @@ static void reset_slot(GrWindowSlot *slot) {
     slot->last_canvas_w = 0.0f;
     slot->last_canvas_h = 0.0f;
     slot->last_canvas_scale = 1.0f;
+    slot->scroll_x = 0.0f;
+    slot->scroll_y = 0.0f;
     slot->clear_rgba = 0x000000FFu;
+    slot->touch_events_enabled = 0;
+    slot->touch_consume = 0;
+    slot->gesture_events_enabled = 0;
+    slot->gesture_consume = 0;
 }
 
 static GrWindowSlot *get_slot(uint32_t handle) {
@@ -1474,9 +1686,108 @@ static int on_canvas_event(GrRid widget, const RavenEventArg *event, void *user_
             push_event(ev);
             return GR_R_TRUE;
 
+        case GR_R_EVENT_MOUSE_ENTER:
+            ev.kind = GR_EV_MOUSE_ENTER;
+            ev.x = event->local_x;
+            ev.y = event->local_y;
+            push_event(ev);
+            return GR_R_FALSE;
+
+        case GR_R_EVENT_MOUSE_LEAVE:
+            ev.kind = GR_EV_MOUSE_LEAVE;
+            ev.x = event->local_x;
+            ev.y = event->local_y;
+            push_event(ev);
+            return GR_R_FALSE;
+
+        case GR_R_EVENT_FOCUS_GAINED:
+            ev.kind = GR_EV_FOCUS_GAINED;
+            push_event(ev);
+            return GR_R_FALSE;
+
+        case GR_R_EVENT_FOCUS_LOST:
+            ev.kind = GR_EV_FOCUS_LOST;
+            push_event(ev);
+            return GR_R_FALSE;
+
         default:
             return GR_R_FALSE;
     }
+}
+
+static uint32_t map_touch_phase(int p) {
+    if (p == GR_R_TOUCH_DOWN) { return GR_TOUCH_EV_DOWN; }
+    if (p == GR_R_TOUCH_MOVE) { return GR_TOUCH_EV_MOVE; }
+    if (p == GR_R_TOUCH_UP) { return GR_TOUCH_EV_UP; }
+    if (p == GR_R_TOUCH_CANCEL) { return GR_TOUCH_EV_CANCEL; }
+    return GR_TOUCH_EV_NONE;
+}
+
+static int on_canvas_touch(GrRid widget, const RavenTouchEventArg *event, void *user_data) {
+    GrWindowSlot *slot = (GrWindowSlot *)user_data;
+    if (!slot || !slot->active || !event || slot->canvas_id != widget || !slot->touch_events_enabled) {
+        return GR_R_FALSE;
+    }
+    GrGfxTouchEvent ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.phase = map_touch_phase((int)event->phase);
+    ev.window_handle = slot->handle;
+    ev.finger_id = (int32_t)event->id;
+    ev.x = event->local_x;
+    ev.y = event->local_y;
+    ev.pressure = event->pressure;
+    ev.width = event->width;
+    ev.height = event->height;
+    ev.count = (int32_t)event->count;
+    ev.modifiers = (uint32_t)event->modifiers;
+    push_touch_event(ev);
+    return slot->touch_consume ? GR_R_TRUE : GR_R_FALSE;
+}
+
+static uint32_t map_gesture_phase(int p) {
+    if (p == GR_R_GESTURE_BEGIN) { return GR_GESTURE_EV_BEGIN; }
+    if (p == GR_R_GESTURE_UPDATE) { return GR_GESTURE_EV_UPDATE; }
+    if (p == GR_R_GESTURE_END) { return GR_GESTURE_EV_END; }
+    return GR_GESTURE_EV_NONE;
+}
+
+static uint32_t map_gesture_kind(int k) {
+    if (k == GR_R_GESTURE_PINCH) { return GR_GESTURE_EV_KIND_PINCH; }
+    if (k == GR_R_GESTURE_SWIPE) { return GR_GESTURE_EV_KIND_SWIPE; }
+    return GR_GESTURE_EV_KIND_NONE;
+}
+
+static uint32_t map_gesture_device(int d) {
+    if (d == GR_R_GESTURE_DEVICE_TOUCHSCREEN) { return GR_GESTURE_EV_DEV_TOUCHSCREEN; }
+    if (d == GR_R_GESTURE_DEVICE_TRACKPAD) { return GR_GESTURE_EV_DEV_TRACKPAD; }
+    return GR_GESTURE_EV_DEV_NONE;
+}
+
+static int on_canvas_gesture(GrRid widget, const RavenGestureEventArg *event, void *user_data) {
+    GrWindowSlot *slot = (GrWindowSlot *)user_data;
+    if (!slot || !slot->active || !event || slot->canvas_id != widget || !slot->gesture_events_enabled) {
+        return GR_R_FALSE;
+    }
+    GrGfxGestureEvent ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.phase = map_gesture_phase((int)event->phase);
+    ev.kind = map_gesture_kind((int)event->kind);
+    ev.device = map_gesture_device((int)event->device);
+    ev.window_handle = slot->handle;
+    ev.x = event->local_x;
+    ev.y = event->local_y;
+    ev.scale = event->scale;
+    ev.scale_delta = event->scale_delta;
+    ev.pan_x = event->pan_x;
+    ev.pan_y = event->pan_y;
+    ev.total_x = event->total_x;
+    ev.total_y = event->total_y;
+    ev.rotation = event->rotation;
+    ev.rotation_delta = event->rotation_delta;
+    ev.fingers = (int32_t)event->fingers;
+    ev.cancelled = event->cancelled ? 1 : 0;
+    push_gesture_event(ev);
+    return slot->gesture_consume ? GR_R_TRUE : GR_R_FALSE;
 }
 
 static void on_raven_action(GrRid sender, const char *action, void *user_data) {
@@ -1928,13 +2239,27 @@ static void on_canvas_paint(
     GrMat2D cur_xform = gr_mat_identity();
 
     char text_stack[1024];
+    int has_scroll = (slot->scroll_x != 0.0f || slot->scroll_y != 0.0f)
+        && gr_is_finite(slot->scroll_x) && gr_is_finite(slot->scroll_y);
 
     for (size_t i = 0; i < slot->cmd_count; i++) {
         const GrDisplayCmd *c = &slot->cmds[i];
         float r, g, b, a;
         unpack_rgba(c->rgba, &r, &g, &b, &a);
-        int aa_xform = gr_mat_is_axis_aligned(cur_xform);
-        int pos_aa_xform = aa_xform && cur_xform.a > 0.0f && cur_xform.d > 0.0f;
+        // Defense(retained_scroll_shift): shifts non-fixed commands at root translation
+        // without mutating cur_xform or copying slot->cmds; skips non-finite results.
+        // Cost: nested transforms or fixed chrome drift when scroll modifies cur_xform.
+        GrMat2D eff_xform = cur_xform;
+        if (has_scroll && (c->flags & GR_DL_FLAG_FIXED) == 0u) {
+            float stx = eff_xform.tx + slot->scroll_x;
+            float sty = eff_xform.ty + slot->scroll_y;
+            if (gr_is_finite(stx) && gr_is_finite(sty)) {
+                eff_xform.tx = stx;
+                eff_xform.ty = sty;
+            }
+        }
+        int aa_xform = gr_mat_is_axis_aligned(eff_xform);
+        int pos_aa_xform = aa_xform && eff_xform.a > 0.0f && eff_xform.d > 0.0f;
 
         switch (c->kind) {
             case GR_CMD_RECT: {
@@ -1952,7 +2277,7 @@ static void on_canvas_paint(
                 if (aa_xform) {
                     float nx, ny, nw, nh;
                     GrRadii8 nr;
-                    if (!gr_mat_transform_rect_aa8(cur_xform, c->x, c->y, c->w, c->h, &radii, &nx, &ny, &nw, &nh, &nr)) {
+                    if (!gr_mat_transform_rect_aa8(eff_xform, c->x, c->y, c->w, c->h, &radii, &nx, &ny, &nw, &nh, &nr)) {
                         break;
                     }
                     if (rounded_clip_count > 0) {
@@ -1962,10 +2287,10 @@ static void on_canvas_paint(
                     }
                 } else if (gr_radii8_max(&radii) < 0.25f && rounded_clip_count == 0) {
                     float x0, y0, x1, y1, x2, y2, x3, y3;
-                    gr_mat_apply(cur_xform, c->x, c->y, &x0, &y0);
-                    gr_mat_apply(cur_xform, c->x + c->w, c->y, &x1, &y1);
-                    gr_mat_apply(cur_xform, c->x + c->w, c->y + c->h, &x2, &y2);
-                    gr_mat_apply(cur_xform, c->x, c->y + c->h, &x3, &y3);
+                    gr_mat_apply(eff_xform, c->x, c->y, &x0, &y0);
+                    gr_mat_apply(eff_xform, c->x + c->w, c->y, &x1, &y1);
+                    gr_mat_apply(eff_xform, c->x + c->w, c->y + c->h, &x2, &y2);
+                    gr_mat_apply(eff_xform, c->x, c->y + c->h, &x3, &y3);
                     if (!gr_is_finite(x0) || !gr_is_finite(y0) || !gr_is_finite(x1) || !gr_is_finite(y1)
                         || !gr_is_finite(x2) || !gr_is_finite(y2) || !gr_is_finite(x3) || !gr_is_finite(y3))
                     {
@@ -1974,7 +2299,7 @@ static void on_canvas_paint(
                     g_gfx.api.Rdraw_triangle(painter, x0, y0, x1, y1, x2, y2, r, g, b, a);
                     g_gfx.api.Rdraw_triangle(painter, x0, y0, x2, y2, x3, y3, r, g, b, a);
                 } else {
-                    draw_rotated_cmd_cached(painter, slot, i, cur_xform, clip_stack, clip_depth);
+                    draw_rotated_cmd_cached(painter, slot, i, eff_xform, clip_stack, clip_depth);
                 }
                 break;
             }
@@ -1995,15 +2320,15 @@ static void on_canvas_paint(
                 if (aa_xform) {
                     float nx, ny, nw, nh;
                     GrRadii8 nr;
-                    if (!gr_mat_transform_rect_aa8(cur_xform, c->x, c->y, c->w, c->h, &radii, &nx, &ny, &nw, &nh, &nr)) {
+                    if (!gr_mat_transform_rect_aa8(eff_xform, c->x, c->y, c->w, c->h, &radii, &nx, &ny, &nw, &nh, &nr)) {
                         break;
                     }
-                    float sc = gr_sqrtf(gr_fabsf(cur_xform.a * cur_xform.d));
+                    float sc = gr_sqrtf(gr_fabsf(eff_xform.a * eff_xform.d));
                     float thick = c->p1 * (sc > 0.01f ? sc : 1.0f);
                     if (!gr_is_finite(thick)) { break; }
                     draw_rect_outline8_raw(painter, nx, ny, nw, nh, &nr, thick, r, g, b, a);
                 } else {
-                    draw_rotated_cmd_cached(painter, slot, i, cur_xform, clip_stack, clip_depth);
+                    draw_rotated_cmd_cached(painter, slot, i, eff_xform, clip_stack, clip_depth);
                 }
                 break;
             }
@@ -2029,17 +2354,17 @@ static void on_canvas_paint(
                 if (aa_xform) {
                     float nx, ny, nw, nh;
                     GrRadii8 nr;
-                    if (!gr_mat_transform_rect_aa8(cur_xform, c->x, c->y, c->w, c->h, &radii, &nx, &ny, &nw, &nh, &nr)) {
+                    if (!gr_mat_transform_rect_aa8(eff_xform, c->x, c->y, c->w, c->h, &radii, &nx, &ny, &nw, &nh, &nr)) {
                         break;
                     }
                     float ncx = nx, ncy = ny, ncw = nw, nch = nh;
                     GrRadii8 ncr = nr;
                     if (cutout) {
-                        if (!gr_mat_transform_rect_aa8(cur_xform, cut_x, cut_y, cut_w, cut_h, &cut_r, &ncx, &ncy, &ncw, &nch, &ncr)) {
+                        if (!gr_mat_transform_rect_aa8(eff_xform, cut_x, cut_y, cut_w, cut_h, &cut_r, &ncx, &ncy, &ncw, &nch, &ncr)) {
                             break;
                         }
                     }
-                    float sc = gr_sqrtf(gr_fabsf(cur_xform.a * cur_xform.d));
+                    float sc = gr_sqrtf(gr_fabsf(eff_xform.a * eff_xform.d));
                     float blur = (c->p1 > 0.0f ? c->p1 : 0.0f) * (sc > 0.01f ? sc : 1.0f);
                     draw_outer_shadow8(
                         painter, nx, ny, nw, nh, &nr, blur, cutout,
@@ -2047,7 +2372,7 @@ static void on_canvas_paint(
                         r, g, b, a
                     );
                 } else {
-                    draw_rotated_cmd_cached(painter, slot, i, cur_xform, clip_stack, clip_depth);
+                    draw_rotated_cmd_cached(painter, slot, i, eff_xform, clip_stack, clip_depth);
                 }
                 break;
             }
@@ -2084,20 +2409,20 @@ static void on_canvas_paint(
                 if (aa_xform) {
                     float nx, ny, nw, nh;
                     GrRadii8 nr;
-                    if (!gr_mat_transform_rect_aa8(cur_xform, c->x, c->y, c->w, c->h, &radii, &nx, &ny, &nw, &nh, &nr)) {
+                    if (!gr_mat_transform_rect_aa8(eff_xform, c->x, c->y, c->w, c->h, &radii, &nx, &ny, &nw, &nh, &nr)) {
                         break;
                     }
-                    float sc = gr_sqrtf(gr_fabsf(cur_xform.a * cur_xform.d));
+                    float sc = gr_sqrtf(gr_fabsf(eff_xform.a * eff_xform.d));
                     float eff_sc = (sc > 0.01f) ? sc : 1.0f;
                     draw_inset_shadow8(
                         painter, nx, ny, nw, nh, &nr,
-                        ox * cur_xform.a, oy * cur_xform.d,
+                        ox * eff_xform.a, oy * eff_xform.d,
                         (c->p1 > 0.0f ? c->p1 : 0.0f) * eff_sc,
                         spread * eff_sc,
                         r, g, b, a
                     );
                 } else {
-                    draw_rotated_cmd_cached(painter, slot, i, cur_xform, clip_stack, clip_depth);
+                    draw_rotated_cmd_cached(painter, slot, i, eff_xform, clip_stack, clip_depth);
                 }
                 break;
             }
@@ -2117,7 +2442,7 @@ static void on_canvas_paint(
                     }
                     float nx, ny, nw, nh;
                     GrRadii8 nr;
-                    if (!gr_mat_transform_rect_aa8(cur_xform, c->x, c->y, c->w, c->h, &radii, &nx, &ny, &nw, &nh, &nr)
+                    if (!gr_mat_transform_rect_aa8(eff_xform, c->x, c->y, c->w, c->h, &radii, &nx, &ny, &nw, &nh, &nr)
                         || nw <= 0.0f || nh <= 0.0f)
                     {
                         break;
@@ -2130,7 +2455,7 @@ static void on_canvas_paint(
                         g_gfx.api.Rdraw_image(painter, tex, nx, ny, nw, nh, 1.0f, 1.0f, 1.0f, 1.0f);
                     }
                 } else {
-                    draw_rotated_cmd_cached(painter, slot, i, cur_xform, clip_stack, clip_depth);
+                    draw_rotated_cmd_cached(painter, slot, i, eff_xform, clip_stack, clip_depth);
                 }
                 break;
             }
@@ -2143,9 +2468,9 @@ static void on_canvas_paint(
                     break;
                 }
                 float x0, y0, x1, y1;
-                gr_mat_apply(cur_xform, c->x, c->y, &x0, &y0);
-                gr_mat_apply(cur_xform, c->w, c->h, &x1, &y1);
-                float sc = gr_sqrtf(gr_fabsf(cur_xform.a * cur_xform.d - cur_xform.b * cur_xform.c));
+                gr_mat_apply(eff_xform, c->x, c->y, &x0, &y0);
+                gr_mat_apply(eff_xform, c->w, c->h, &x1, &y1);
+                float sc = gr_sqrtf(gr_fabsf(eff_xform.a * eff_xform.d - eff_xform.b * eff_xform.c));
                 g_gfx.api.Rdraw_line(painter, x0, y0, x1, y1, c->p1 * (sc > 0.01f ? sc : 1.0f), r, g, b, a);
                 break;
             }
@@ -2156,12 +2481,12 @@ static void on_canvas_paint(
                 {
                     break;
                 }
-                if (aa_xform && gr_fabsf(gr_fabsf(cur_xform.a) - gr_fabsf(cur_xform.d)) < 1e-3f) {
+                if (aa_xform && gr_fabsf(gr_fabsf(eff_xform.a) - gr_fabsf(eff_xform.d)) < 1e-3f) {
                     float cx, cy;
-                    gr_mat_apply(cur_xform, c->x, c->y, &cx, &cy);
-                    g_gfx.api.Rdraw_circle(painter, cx, cy, c->p0 * gr_fabsf(cur_xform.a), r, g, b, a);
+                    gr_mat_apply(eff_xform, c->x, c->y, &cx, &cy);
+                    g_gfx.api.Rdraw_circle(painter, cx, cy, c->p0 * gr_fabsf(eff_xform.a), r, g, b, a);
                 } else {
-                    draw_rotated_cmd_cached(painter, slot, i, cur_xform, clip_stack, clip_depth);
+                    draw_rotated_cmd_cached(painter, slot, i, eff_xform, clip_stack, clip_depth);
                 }
                 break;
             }
@@ -2188,8 +2513,8 @@ static void on_canvas_paint(
                 );
                 GrRid font = (c->resource_id == 0u) ? GR_R_INVALID_ID : (GrRid)c->resource_id;
                 float tx, ty;
-                gr_mat_apply(cur_xform, c->x, c->y, &tx, &ty);
-                float sc = gr_sqrtf(gr_fabsf(cur_xform.a * cur_xform.d - cur_xform.b * cur_xform.c));
+                gr_mat_apply(eff_xform, c->x, c->y, &tx, &ty);
+                float sc = gr_sqrtf(gr_fabsf(eff_xform.a * eff_xform.d - eff_xform.b * eff_xform.c));
                 g_gfx.api.Rdraw_text(painter, font, c->p1 * (sc > 0.01f ? sc : 1.0f), tx, ty, str, r, g, b, a);
                 if (heap_used) {
                     free(str);
@@ -2228,16 +2553,16 @@ static void on_canvas_paint(
                     }
                 }
                 if (!aa_xform) {
-                    draw_rotated_cmd_cached(painter, slot, i, cur_xform, clip_stack, clip_depth);
+                    draw_rotated_cmd_cached(painter, slot, i, eff_xform, clip_stack, clip_depth);
                     break;
                 }
-                int flip_x = (cur_xform.a < 0.0f);
-                int flip_y = (cur_xform.d < 0.0f);
+                int flip_x = (eff_xform.a < 0.0f);
+                int flip_y = (eff_xform.d < 0.0f);
                 int is_flipped = flip_x || flip_y;
                 GrRadii8 zr = gr_radii8_zero();
                 float nx, ny, nw, nh;
                 GrRadii8 nr;
-                if (!gr_mat_transform_rect_aa8(cur_xform, c->x, c->y, c->w, c->h, &zr, &nx, &ny, &nw, &nh, &nr)
+                if (!gr_mat_transform_rect_aa8(eff_xform, c->x, c->y, c->w, c->h, &zr, &nx, &ny, &nw, &nh, &nr)
                     || nw <= 0.0f || nh <= 0.0f)
                 {
                     break;
@@ -2257,7 +2582,7 @@ static void on_canvas_paint(
                     break;
                 }
                 if (is_flipped) {
-                    draw_rotated_cmd_cached(painter, slot, i, cur_xform, clip_stack, clip_depth);
+                    draw_rotated_cmd_cached(painter, slot, i, eff_xform, clip_stack, clip_depth);
                     break;
                 }
                 GrRid draw_tex = src_tex;
@@ -2287,13 +2612,13 @@ static void on_canvas_paint(
                 if (aa_xform) {
                     float nx, ny, nw, nh;
                     GrRadii8 nr;
-                    if (!gr_mat_transform_rect_aa8(cur_xform, c->x, c->y, c->w, c->h, &radii, &nx, &ny, &nw, &nh, &nr)) {
+                    if (!gr_mat_transform_rect_aa8(eff_xform, c->x, c->y, c->w, c->h, &radii, &nx, &ny, &nw, &nh, &nr)) {
                         break;
                     }
                     draw_glass8_raw(painter, nx, ny, nw, nh, &nr, r, g, b, a);
                 } else {
                     float ax0, ay0, ax1, ay1;
-                    gr_mat_transform_aabb(cur_xform, c->x, c->y, c->w, c->h, &ax0, &ay0, &ax1, &ay1);
+                    gr_mat_transform_aabb(eff_xform, c->x, c->y, c->w, c->h, &ax0, &ay0, &ax1, &ay1);
                     if (!gr_is_finite(ax0) || !gr_is_finite(ay0) || !gr_is_finite(ax1) || !gr_is_finite(ay1)
                         || !gr_is_finite(ax1 - ax0) || !gr_is_finite(ay1 - ay0))
                     {
@@ -2323,13 +2648,13 @@ static void on_canvas_paint(
                     float nx, ny, nw, nh;
                     GrRadii8 nr = gr_radii8_zero();
                     if (aa_xform) {
-                        if (!gr_mat_transform_rect_aa8(cur_xform, c->x, c->y, cw, ch, &radii, &nx, &ny, &nw, &nh, &nr)) {
+                        if (!gr_mat_transform_rect_aa8(eff_xform, c->x, c->y, cw, ch, &radii, &nx, &ny, &nw, &nh, &nr)) {
                             clip_overflow++;
                             break;
                         }
                     } else {
                         float ax0, ay0, ax1, ay1;
-                        gr_mat_transform_aabb(cur_xform, c->x, c->y, cw, ch, &ax0, &ay0, &ax1, &ay1);
+                        gr_mat_transform_aabb(eff_xform, c->x, c->y, cw, ch, &ax0, &ay0, &ax1, &ay1);
                         nx = ax0; ny = ay0; nw = ax1 - ax0; nh = ay1 - ay0;
                         if (!gr_is_finite(nx) || !gr_is_finite(ny) || !gr_is_finite(nw) || !gr_is_finite(nh)) {
                             clip_overflow++;
@@ -2357,7 +2682,7 @@ static void on_canvas_paint(
 
             case GR_CMD_PUSH_CLIP_PATH:
                 if (clip_depth < GR_MAX_CLIP_DEPTH) {
-                    i = execute_clip_path_block(painter, slot, i, cur_xform, clip_stack, clip_depth);
+                    i = execute_clip_path_block(painter, slot, i, eff_xform, clip_stack, clip_depth);
                 } else {
                     clip_overflow++;
                 }
@@ -2402,7 +2727,7 @@ static void on_canvas_paint(
                 break;
 
             case GR_CMD_PUSH_LAYER:
-                i = execute_layer_block(painter, slot, i, cur_xform, clip_stack, clip_depth);
+                i = execute_layer_block(painter, slot, i, eff_xform, clip_stack, clip_depth);
                 break;
 
             case GR_CMD_POP_LAYER:
@@ -2488,6 +2813,10 @@ int32_t goose_raven_init(
     g_gfx.ev_head = 0;
     g_gfx.ev_count = 0;
     g_gfx.ev_dropped = 0;
+    g_gfx.touch_head = 0;
+    g_gfx.touch_count = 0;
+    g_gfx.gesture_head = 0;
+    g_gfx.gesture_count = 0;
     g_gfx.act_head = 0;
     g_gfx.act_count = 0;
     g_gfx.timer_head = 0;
@@ -3237,23 +3566,29 @@ int32_t goose_raven_window_is_maximized(uint32_t handle) {
 }
 
 #ifdef _WIN32
-typedef HWND  (WINAPI *GrSetCaptureFn)(HWND);
-typedef HWND  (WINAPI *GrGetCaptureFn)(void);
-typedef BOOL  (WINAPI *GrReleaseCaptureFn)(void);
-typedef BOOL  (WINAPI *GrGetCursorPosFn)(LPPOINT);
-typedef BOOL  (WINAPI *GrScreenToClientFn)(HWND, LPPOINT);
-typedef SHORT (WINAPI *GrGetAsyncKeyStateFn)(int);
-typedef int   (WINAPI *GrGetSystemMetricsFn)(int);
+typedef HWND     (WINAPI *GrSetCaptureFn)(HWND);
+typedef HWND     (WINAPI *GrGetCaptureFn)(void);
+typedef BOOL     (WINAPI *GrReleaseCaptureFn)(void);
+typedef BOOL     (WINAPI *GrGetCursorPosFn)(LPPOINT);
+typedef BOOL     (WINAPI *GrScreenToClientFn)(HWND, LPPOINT);
+typedef SHORT    (WINAPI *GrGetAsyncKeyStateFn)(int);
+typedef int      (WINAPI *GrGetSystemMetricsFn)(int);
+typedef HMONITOR (WINAPI *GrMonitorFromWindowFn)(HWND, DWORD);
+typedef BOOL     (WINAPI *GrGetMonitorInfoWFn)(HMONITOR, LPMONITORINFO);
+typedef BOOL     (WINAPI *GrEnumDisplaySettingsWFn)(LPCWSTR, DWORD, DEVMODEW *);
 
 static struct {
-    int                     resolved;
-    GrSetCaptureFn       set_capture;
-    GrGetCaptureFn       get_capture;
-    GrReleaseCaptureFn   release_capture;
-    GrGetCursorPosFn     get_cursor_pos;
-    GrScreenToClientFn   screen_to_client;
-    GrGetAsyncKeyStateFn get_async_key_state;
-    GrGetSystemMetricsFn get_system_metrics;
+    int                      resolved;
+    GrSetCaptureFn           set_capture;
+    GrGetCaptureFn           get_capture;
+    GrReleaseCaptureFn       release_capture;
+    GrGetCursorPosFn         get_cursor_pos;
+    GrScreenToClientFn       screen_to_client;
+    GrGetAsyncKeyStateFn     get_async_key_state;
+    GrGetSystemMetricsFn     get_system_metrics;
+    GrMonitorFromWindowFn    monitor_from_window;
+    GrGetMonitorInfoWFn      get_monitor_info_w;
+    GrEnumDisplaySettingsWFn enum_display_settings_w;
 } g_win32_user = {0};
 
 static int load_u32_sym(HMODULE mod, void *out_fn, const char *name) {
@@ -3276,6 +3611,9 @@ static void ensure_win32_user(void) {
     (void)load_u32_sym(u32, &g_win32_user.screen_to_client, "ScreenToClient");
     (void)load_u32_sym(u32, &g_win32_user.get_async_key_state, "GetAsyncKeyState");
     (void)load_u32_sym(u32, &g_win32_user.get_system_metrics, "GetSystemMetrics");
+    (void)load_u32_sym(u32, &g_win32_user.monitor_from_window, "MonitorFromWindow");
+    (void)load_u32_sym(u32, &g_win32_user.get_monitor_info_w, "GetMonitorInfoW");
+    (void)load_u32_sym(u32, &g_win32_user.enum_display_settings_w, "EnumDisplaySettingsW");
 }
 
 static HWND get_slot_hwnd(GrWindowSlot *slot) {
@@ -3387,16 +3725,102 @@ void goose_raven_set_cursor(uint32_t handle, int32_t cursor_kind) {
     GrWindowSlot *slot = get_slot(handle);
     if (!slot) { return; }
     int rc = GR_R_CURSOR_ARROW;
-    if (cursor_kind == 1) {
-        rc = GR_R_CURSOR_IBEAM;
-    } else if (cursor_kind == 2) {
-        rc = GR_R_CURSOR_HAND;
-    } else if (cursor_kind == 3) {
-        rc = GR_R_CURSOR_RESIZE_H;
-    } else if (cursor_kind == 4) {
-        rc = GR_R_CURSOR_RESIZE_V;
+    switch (cursor_kind) {
+        case 1: rc = GR_R_CURSOR_IBEAM; break;
+        case 2: rc = GR_R_CURSOR_HAND; break;
+        case 3: rc = GR_R_CURSOR_RESIZE_H; break;
+        case 4: rc = GR_R_CURSOR_RESIZE_V; break;
+        case 5: rc = GR_R_CURSOR_CROSSHAIR; break;
+        case 6: rc = GR_R_CURSOR_RESIZE_NWSE; break;
+        case 7: rc = GR_R_CURSOR_RESIZE_NESW; break;
+        case 8: rc = GR_R_CURSOR_MOVE; break;
+        case 9: rc = GR_R_CURSOR_NOT_ALLOWED; break;
+        case 10: rc = GR_R_CURSOR_NONE; break;
+        default: rc = GR_R_CURSOR_ARROW; break;
     }
     g_gfx.api.Rwidget_set_cursor(slot->canvas_id, (RavenCursorArg)rc);
+}
+
+float goose_raven_window_refresh_hz(uint32_t handle) {
+    if (!g_gfx.initialized) { return 0.0f; }
+    GrWindowSlot *slot = get_slot(handle);
+    if (!slot) { return 0.0f; }
+#ifdef _WIN32
+    ensure_win32_user();
+    if (!g_win32_user.monitor_from_window || !g_win32_user.get_monitor_info_w
+        || !g_win32_user.enum_display_settings_w)
+    {
+        return 0.0f;
+    }
+    HWND hwnd = get_slot_hwnd(slot);
+    if (!hwnd) { return 0.0f; }
+    HMONITOR mon = g_win32_user.monitor_from_window(hwnd, MONITOR_DEFAULTTONEAREST);
+    if (!mon) { return 0.0f; }
+    MONITORINFOEXW mi;
+    memset(&mi, 0, sizeof(mi));
+    mi.cbSize = (DWORD)sizeof(mi);
+    if (!g_win32_user.get_monitor_info_w(mon, (LPMONITORINFO)&mi)) {
+        return 0.0f;
+    }
+    DEVMODEW dm;
+    memset(&dm, 0, sizeof(dm));
+    dm.dmSize = (WORD)sizeof(dm);
+    if (!g_win32_user.enum_display_settings_w(mi.szDevice, ENUM_CURRENT_SETTINGS, &dm)) {
+        return 0.0f;
+    }
+    // Windows reports 0 or 1 for "hardware default" rather than a real refresh rate.
+    if (dm.dmDisplayFrequency >= 2u && dm.dmDisplayFrequency <= 1000u) {
+        return (float)dm.dmDisplayFrequency;
+    }
+#endif
+    return 0.0f;
+}
+
+int32_t goose_raven_set_scroll_offset(uint32_t handle, float dx, float dy) {
+    if (!g_gfx.initialized) {
+        return GR_GFX_ERR_NOT_INIT;
+    }
+    if (!gr_is_finite(dx) || !gr_is_finite(dy)) {
+        return GR_GFX_ERR_INVALID_ARG;
+    }
+    GrWindowSlot *slot = get_slot(handle);
+    if (!slot) {
+        return GR_GFX_ERR_INVALID_ARG;
+    }
+    if (slot->scroll_x == dx && slot->scroll_y == dy) {
+        return GR_GFX_OK;
+    }
+    slot->scroll_x = dx;
+    slot->scroll_y = dy;
+    g_gfx.api.Rwidget_invalidate(slot->canvas_id);
+    g_gfx.api.Rwindow_request_redraw(slot->window_id);
+    return GR_GFX_OK;
+}
+
+void goose_raven_set_touch_events(uint32_t handle, int32_t enabled, int32_t consume) {
+    if (!g_gfx.initialized) { return; }
+    GrWindowSlot *slot = get_slot(handle);
+    if (!slot) { return; }
+    slot->touch_events_enabled = enabled ? 1 : 0;
+    slot->touch_consume = (enabled && consume) ? 1 : 0;
+    g_gfx.api.Rwidget_set_touch_callback(
+        slot->canvas_id,
+        enabled ? on_canvas_touch : NULL,
+        enabled ? slot : NULL
+    );
+}
+
+void goose_raven_set_gesture_events(uint32_t handle, int32_t enabled, int32_t consume) {
+    if (!g_gfx.initialized) { return; }
+    GrWindowSlot *slot = get_slot(handle);
+    if (!slot) { return; }
+    slot->gesture_events_enabled = enabled ? 1 : 0;
+    slot->gesture_consume = (enabled && consume) ? 1 : 0;
+    g_gfx.api.Rwidget_set_gesture_callback(
+        slot->canvas_id,
+        enabled ? on_canvas_gesture : NULL,
+        enabled ? slot : NULL
+    );
 }
 
 void goose_raven_clipboard_set(GrBytesRo text) {
@@ -3598,6 +4022,8 @@ static int32_t submit_display_list_raw(
     }
     slot->cmd_count = n_cmds;
     slot->text_len = n_text;
+    slot->scroll_x = 0.0f;
+    slot->scroll_y = 0.0f;
 
     g_gfx.api.Rwidget_invalidate(slot->canvas_id);
     g_gfx.api.Rwindow_request_redraw(slot->window_id);
@@ -3708,6 +4134,30 @@ int32_t goose_raven_poll_event(GrGfxEvent *ev_out) {
     GrGfxEvent ev = g_gfx.ev_ring[g_gfx.ev_head];
     g_gfx.ev_head = (g_gfx.ev_head + 1u) % GR_EVENT_RING_CAP;
     g_gfx.ev_count--;
+
+    memcpy(ev_out, &ev, sizeof(ev));
+    return 1;
+}
+
+int32_t goose_raven_poll_touch_event(GrGfxTouchEvent *ev_out) {
+    if (!g_gfx.initialized || !ev_out || g_gfx.touch_count == 0) {
+        return 0;
+    }
+    GrGfxTouchEvent ev = g_gfx.touch_ring[g_gfx.touch_head];
+    g_gfx.touch_head = (g_gfx.touch_head + 1u) % GR_TOUCH_RING_CAP;
+    g_gfx.touch_count--;
+
+    memcpy(ev_out, &ev, sizeof(ev));
+    return 1;
+}
+
+int32_t goose_raven_poll_gesture_event(GrGfxGestureEvent *ev_out) {
+    if (!g_gfx.initialized || !ev_out || g_gfx.gesture_count == 0) {
+        return 0;
+    }
+    GrGfxGestureEvent ev = g_gfx.gesture_ring[g_gfx.gesture_head];
+    g_gfx.gesture_head = (g_gfx.gesture_head + 1u) % GR_GESTURE_RING_CAP;
+    g_gfx.gesture_count--;
 
     memcpy(ev_out, &ev, sizeof(ev));
     return 1;
