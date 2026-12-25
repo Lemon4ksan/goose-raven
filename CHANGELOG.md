@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.7.0](https://github.com/Lemon4ksan/goose-raven/compare/v0.6.3...v0.7.0) (2026-12-25)
+
+
+### Features
+
+* **interactivity:** add cursors, touch/gesture queues, frame pacing, and retained scroll offset ([#22](https://github.com/Lemon4ksan/goose-raven/issues/22)) ([8fd6093](https://github.com/Lemon4ksan/goose-raven/commit/8fd60931aac3b237647681d75c67baca9bacd269))
+
 ## [0.6.3](https://github.com/Lemon4ksan/goose-raven/compare/v0.6.2...v0.6.3) (2026-12-21)
 
 
